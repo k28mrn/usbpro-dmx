@@ -385,6 +385,23 @@ describe("send with hostile input", () => {
 		expect(dmx.state).toBe(PortState.open);
 		expect(framesOf(1)).toEqual([frame(1)]);
 	});
+
+	it("S23: a getter that calls close() does not strand the callback", async () => {
+		control.openDelayMs = 10;
+		const { dmx } = createDmx({ keepAliveMs: 0 });
+		const recorded = recorder();
+		dmx.send({
+			get data() {
+				void dmx.close();
+				return frame(1);
+			},
+			callback: recorded.callback,
+		});
+		await settle(dmx.close());
+		expect(recorded.calls).toHaveLength(1);
+		expect(errorCode(recorded)).toBe(ErrorCode.notOpen);
+		expect(control.ports).toEqual([]);
+	});
 });
 
 describe("send across reopening", () => {

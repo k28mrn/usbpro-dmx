@@ -251,6 +251,7 @@ async #runClose(blackout, timeoutMs, finish): Promise<Error | null> {
 1. `const input = props ?? {}`、先に `input.callback` を読み（関数でない callback は無視）、続けて `universe` / `data` を読む
    - 入力の読み取り（getter・`length`・正規化のコピー）はすべて try/catch で囲み、例外は `ERR_INVALID_DATA` として callback に非同期で返す（`send()` は throw しない契約）。例: 例外を投げる getter、`length` を偽る Uint8Array（コピーで RangeError）
    - callback を最初に読むのは、ほかのフィールドが throw しても callback を呼べるようにするため。正規化（コピー）は一致判定の後なので、noChange のときはアロケーションしない
+   - 配送先は入力を読み終えた後の `#route` で決める（getter が `close()` などを再入で呼んでも、古い route で `#held` に callback を残さない）
 2. `universe !== 0` → error `ERR_INVALID_UNIVERSE`
 3. `util.types.isUint8Array(data)` でない → error `ERR_INVALID_DATA`（Buffer は可、`number[]` 不可）
 4. 長さが 1〜512 外 → error `ERR_INVALID_DATA`
@@ -644,7 +645,7 @@ class SerialPort extends actual.SerialPortMock {
 - S19 close → open 後に同一データが success（キャッシュリセット）
 - S20 changeOptions 後の同一データが新ポートに書かれる / S21 `changeOptions(); send()` 同一 tick で新ポートだけに書かれる
 - S22 `send(A); close()` で A が書かれてから閉じる。close 後の send は `ERR_NOT_OPEN`
-- S23 例外を投げる getter（data / universe / callback）や `length` を偽る Uint8Array でも `send()` は throw せず、callback は非同期に `ERR_INVALID_DATA`。open 中・保持中・再接続中のどれでも、インスタンスはそのまま使える（再接続中は復元フレームも変わらない）
+- S23 例外を投げる getter（data / universe / callback）や `length` を偽る Uint8Array でも `send()` は throw せず、callback は非同期に `ERR_INVALID_DATA`。open 中・保持中・再接続中のどれでも、インスタンスはそのまま使える（再接続中は復元フレームも変わらない）。入力の getter が `close()` を呼んでも callback は取り残されない（配送は入力を読んだ後の route で決める）
 
 ### keep-alive（fake timers）
 - K1 送信後 3.5 秒で同じパケットを 3 回再送 / K2 その間のユーザー send（同一）は noChange / K3 500ms ごとに変化を送れば再送なし / K4 `keepAliveMs: 0` で再送なし / K5 未送信なら何も書かない / K6 再送失敗で `close {disconnected:true}`、`error` なし / K7 close 後タイマー残らない / K8 ユーザー callback を呼ばない

@@ -401,7 +401,6 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	 * @param props - Universe (must be 0), data (1 to 512 bytes) and callback.
 	 */
 	send(props: SendProps): void {
-		const route = this.#route;
 		let callbacks: SendCallback[] = [];
 		let frame: Uint8Array | null = null;
 		// Everything that reads the caller's input is guarded: a throwing getter
@@ -420,7 +419,7 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 				complete(callbacks, SendStatus.error, invalidDataError());
 				return;
 			}
-			if (route !== "reject") {
+			if (this.#route !== "reject") {
 				const base = this.#comparisonBase();
 				if (base && frameEquals(base, data)) {
 					complete(callbacks, SendStatus.noChange);
@@ -432,6 +431,8 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 			complete(callbacks, SendStatus.error, invalidDataError());
 			return;
 		}
+		// Read the route again: a getter of the input may have called close().
+		const route = this.#route;
 		const conn = this.#conn;
 		if (route === "conn" && conn && frame) {
 			conn.submit(frame, callbacks);
