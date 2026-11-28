@@ -17,6 +17,8 @@ export interface Control {
 	failWrite: Error | null;
 	/** When true, writes never complete. */
 	hangWrite: boolean;
+	/** When set, every close fails with this error and the port stays open. */
+	failClose: Error | null;
 	/** Binding-level ports in the order they were opened. */
 	ports: MockPortBinding[];
 	/** Stream-level SerialPort instances in the order they were created. */
@@ -33,6 +35,7 @@ function createControl(): Control {
 		failOpen: null,
 		failWrite: null,
 		hangWrite: false,
+		failClose: null,
 		ports: [],
 		serialPorts: [],
 		log: [],
@@ -89,6 +92,7 @@ export const ControllableBinding: MockBindingInterface = {
 			control.log.push(`close:${path}`);
 			// The lock is released only when the original close runs.
 			if (control.closeDelayMs > 0) await delay(control.closeDelayMs);
+			if (control.failClose) throw control.failClose;
 			return close();
 		};
 		port.write = async (buffer) => {

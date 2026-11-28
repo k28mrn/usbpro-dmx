@@ -1,5 +1,7 @@
 import { MockBinding } from "@serialport/binding-mock";
 import { expect, vi } from "vitest";
+import type { SendStatus } from "../../src/enums";
+import type { SendCallback } from "../../src/types";
 import { control, resetControl } from "./controllable-binding";
 
 /** Default port path used by the tests. */
@@ -127,6 +129,36 @@ export function openPorts(): string[] {
  */
 export function frame(value: number, length = 512): Uint8Array {
 	return new Uint8Array(length).fill(value);
+}
+
+/** Arguments received by a send callback. */
+export interface CallbackCall {
+	/** Reported status. */
+	status: SendStatus;
+	/** Reported message. */
+	message: string | undefined;
+	/** Reported error. */
+	error: Error | undefined;
+	/** Number of arguments the callback received. */
+	arity: number;
+}
+
+/** Send callback that records its calls. */
+export interface CallbackRecorder {
+	/** Callback to pass to `send()` or `submit()`. */
+	callback: SendCallback;
+	/** Calls received so far. */
+	calls: CallbackCall[];
+}
+
+/** Creates a send callback that records its calls. */
+export function recorder(): CallbackRecorder {
+	const calls: CallbackCall[] = [];
+	const callback: SendCallback = (...args) => {
+		const [status, message, error] = args;
+		calls.push({ status, message, error, arity: args.length });
+	};
+	return { callback, calls };
 }
 
 /**

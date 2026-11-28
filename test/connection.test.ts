@@ -1,0 +1,380 @@
+import { describe, expect, it } from "vitest";
+import {
+	attemptOpen,
+	Connection,
+	type ConnectionOptions,
+	closePort,
+	type PortHandle,
+} from "../src/connection";
+import { ErrorCode, SendStatus } from "../src/enums";
+import { UsbProDMXError } from "../src/errors";
+import { normalizeFrame } from "../src/packet";
+import { control, enoent, enxio } from "./helpers/controllable-binding";
+import {
+	createPorts,
+	frame,
+	framesOf,
+	openPorts,
+	PATH,
+	recorder,
+	settle,
+	tick,
+	track,
+} from "./helpers/harness";
+
+/** A connection under test with the losses it reported. */
+interface Connected {
+	/** Connection under test. */
+	connection: Connection;
+	/** Port owned by the connection. */
+	port: PortHandle;
+	/** Errors passed to the lost handler. */
+	lost: UsbProDMXError[];
+}
+
+/**
+ * Opens a mock port and wraps it in a Connection.
+ * Keep-alive is disabled unless requested.
+ * @param options - Timing options.
+ */
+async function connect(
+	options: Partial<ConnectionOptions> = {},
+): Promise<Connected> {
+	createPorts();
+	const port = await attemptOpen(PATH, 250000);
+	const lost: UsbProDMXError[] = [];
+	const connection: Connection = new Connection(
+		port,
+		{ minIntervalMs: 0, keepAliveMs: 0, ...options },
+		(lostConnection, error) => {
+			expect(lostConnection).toBe(connection);
+			lost.push(error);
+		},
+	);
+	track({
+		close: () => connection.shutdown({ blackout: false, timeoutMs: 1000 }),
+	});
+	return { connection, port, lost };
+}
+
+describe("attemptOpen", () => {
+	it("opens a port", async () => {
+		createPorts();
+		const port = await attemptOpen(PATH, 250000);
+		track({ close: () => closePort(port) });
+		expect(port.isOpen).toBe(true);
+		expect(openPorts()).toEqual([PATH]);
+	});
+
+	it("rejects with the open error", async () => {
+		createPorts();
+		control.failOpen = enoent();
+		await expect(attemptOpen(PATH, 250000)).rejects.toBe(control.failOpen);
+	});
+
+	it("rejects when the SerialPort constructor throws", async () => {
+		await expect(attemptOpen("", 250000)).rejects.toBeInstanceOf(TypeError);
+	});
+});
+
+describe("Connection writes", () => {
+	it("writes a submitted frame and reports success asynchronously", async () => {
+		const { connection } = await connect();
+		const { callback, calls } = recorder();
+		connection.submit(normalizeFrame(frame(1)), [callback]);
+		expect(calls).toEqual([]);
+		await tick(0);
+		expect(framesOf(0)).toEqual([frame(1)]);
+		expect(calls).toEqual([
+			{
+				status: SendStatus.success,
+				message: undefined,
+				error: undefined,
+				arity: 1,
+			},
+		]);
+	});
+
+	it("S13: merges frames submitted while a write is in flight", async () => {
+		const { connection } = await connect();
+		const { callback, calls } = recorder();
+		const order: number[] = [];
+		for (let i = 0; i < 200; i++) {
+			connection.submit(normalizeFrame(frame(i)), [
+				(status) => {
+					order.push(i);
+					callback(status);
+				},
+			]);
+		}
+		await tick(0);
+		const frames = framesOf(0);
+		expect(frames.length).toBeLessThanOrEqual(2);
+		expect(frames.at(-1)).toEqual(frame(199));
+		expect(order).toEqual(Array.from({ length: 200 }, (_, i) => i));
+		expect(calls.every((call) => call.status === SendStatus.success)).toBe(
+			true,
+		);
+	});
+
+	it("S14: A (in flight), B, A ends with A", async () => {
+		const { connection } = await connect();
+		connection.submit(normalizeFrame(frame(1)), []);
+		connection.submit(normalizeFrame(frame(2)), []);
+		connection.submit(normalizeFrame(frame(1)), []);
+		await tick(0);
+		expect(framesOf(0).at(-1)).toEqual(frame(1));
+	});
+
+	it("reports the latest accepted frame", async () => {
+		const { connection } = await connect();
+		expect(connection.latestFrame).toBeNull();
+		connection.submit(normalizeFrame(frame(1)), []);
+		expect(connection.latestFrame).toEqual(frame(1));
+		connection.submit(normalizeFrame(frame(2)), []);
+		expect(connection.latestFrame).toEqual(frame(2));
+		await tick(0);
+		expect(connection.latestFrame).toEqual(frame(2));
+	});
+
+	it("S15: throttles write starts to minIntervalMs and writes the newest", async () => {
+		const { connection } = await connect({ minIntervalMs: 25 });
+		connection.submit(normalizeFrame(frame(1)), []);
+		await tick(5);
+		expect(framesOf(0)).toEqual([frame(1)]);
+		connection.submit(normalizeFrame(frame(2)), []);
+		await tick(5);
+		connection.submit(normalizeFrame(frame(3)), []);
+		await tick(14);
+		expect(framesOf(0)).toEqual([frame(1)]);
+		await tick(1);
+		expect(framesOf(0)).toEqual([frame(1), frame(3)]);
+	});
+});
+
+describe("Connection keep-alive", () => {
+	it("K1: rewrites the last frame every keepAliveMs", async () => {
+		const { connection } = await connect({ keepAliveMs: 1000 });
+		connection.submit(normalizeFrame(frame(7)), []);
+		await tick(3500);
+		expect(framesOf(0)).toEqual([frame(7), frame(7), frame(7), frame(7)]);
+	});
+
+	it("K3: does not rewrite while frames keep changing", async () => {
+		const { connection } = await connect({ keepAliveMs: 1000 });
+		for (let i = 0; i < 6; i++) {
+			connection.submit(normalizeFrame(frame(i)), []);
+			await tick(500);
+		}
+		expect(framesOf(0)).toEqual(Array.from({ length: 6 }, (_, i) => frame(i)));
+	});
+
+	it("K4: never rewrites when keepAliveMs is 0", async () => {
+		const { connection } = await connect({ keepAliveMs: 0 });
+		connection.submit(normalizeFrame(frame(7)), []);
+		await tick(5000);
+		expect(framesOf(0)).toEqual([frame(7)]);
+	});
+
+	it("K5: writes nothing before the first frame", async () => {
+		await connect({ keepAliveMs: 1000 });
+		await tick(5000);
+		expect(framesOf(0)).toEqual([]);
+	});
+
+	it("uses max(keepAliveMs, minIntervalMs) as the interval", async () => {
+		const { connection } = await connect({
+			keepAliveMs: 100,
+			minIntervalMs: 300,
+		});
+		connection.submit(normalizeFrame(frame(7)), []);
+		await tick(299);
+		expect(framesOf(0)).toHaveLength(1);
+		await tick(1);
+		expect(framesOf(0)).toHaveLength(2);
+	});
+
+	it("K6/K8: reports a failed keep-alive write as a loss without callbacks", async () => {
+		const { connection, lost } = await connect({ keepAliveMs: 1000 });
+		const { callback, calls } = recorder();
+		connection.submit(normalizeFrame(frame(7)), [callback]);
+		await tick(0);
+		expect(calls).toHaveLength(1);
+		control.failWrite = enxio();
+		await tick(1000);
+		expect(lost).toHaveLength(1);
+		expect(lost[0]?.code).toBe(ErrorCode.disconnected);
+		expect(lost[0]?.cause).toBe(control.failWrite);
+		expect(calls).toHaveLength(1);
+		expect(connection.latestFrame).toEqual(frame(7));
+		await settle(connection.dispose());
+	});
+});
+
+describe("Connection loss", () => {
+	it("fails the frames in flight and pending and remembers the newest", async () => {
+		const { connection, lost } = await connect();
+		control.failWrite = enxio();
+		const first = recorder();
+		const second = recorder();
+		connection.submit(normalizeFrame(frame(1)), [first.callback]);
+		connection.submit(normalizeFrame(frame(2)), [second.callback]);
+		await tick(0);
+		expect(lost).toHaveLength(1);
+		expect(connection.lostError).toBe(lost[0]);
+		for (const { calls } of [first, second]) {
+			expect(calls).toHaveLength(1);
+			expect(calls[0]?.status).toBe(SendStatus.error);
+			expect(calls[0]?.error).toBeInstanceOf(UsbProDMXError);
+			expect(calls[0]?.message).toBe(lost[0]?.message);
+		}
+		expect(connection.latestFrame).toEqual(frame(2));
+		// Frames submitted after the loss are ignored.
+		connection.submit(normalizeFrame(frame(3)), []);
+		await settle(connection.dispose());
+		expect(openPorts()).toEqual([]);
+	});
+
+	it("treats an error event of the port as a loss, once", async () => {
+		const { connection, lost } = await connect();
+		const serialPort = control.serialPorts[0];
+		serialPort?.emit("error", new Error("boom"));
+		serialPort?.emit("error", new Error("again"));
+		expect(lost).toHaveLength(1);
+		expect(lost[0]?.cause).toEqual(new Error("boom"));
+		await settle(connection.dispose());
+		expect(openPorts()).toEqual([]);
+	});
+
+	it("treats a close event of the port as a loss", async () => {
+		const { connection, lost } = await connect();
+		control.serialPorts[0]?.close();
+		await tick(0);
+		expect(lost).toHaveLength(1);
+		await settle(connection.dispose());
+	});
+
+	it("dispose() waits for the OS close started by serialport", async () => {
+		const { connection, lost } = await connect();
+		control.closeDelayMs = 800;
+		control.failWrite = enxio();
+		connection.submit(normalizeFrame(frame(1)), []);
+		await tick(0);
+		expect(lost).toHaveLength(1);
+		let disposed = false;
+		void connection.dispose().then(() => {
+			disposed = true;
+		});
+		await tick(790);
+		expect(disposed).toBe(false);
+		expect(openPorts()).toEqual([PATH]);
+		await tick(20);
+		expect(disposed).toBe(true);
+		expect(openPorts()).toEqual([]);
+	});
+});
+
+describe("Connection shutdown", () => {
+	it("B5: writes the frame in flight, the pending frame and the blackout", async () => {
+		const { connection } = await connect();
+		connection.submit(normalizeFrame(frame(1, 100)), []);
+		connection.submit(normalizeFrame(frame(2, 100)), []);
+		const result = await settle(
+			connection.shutdown({ blackout: true, timeoutMs: 1000 }),
+		);
+		expect(result).toBeNull();
+		expect(framesOf(0)).toEqual([frame(1, 100), frame(2, 100), frame(0, 100)]);
+		expect(openPorts()).toEqual([]);
+	});
+
+	it("B3: blacks out 512 channels when nothing was written", async () => {
+		const { connection } = await connect();
+		await settle(connection.shutdown({ blackout: true, timeoutMs: 1000 }));
+		expect(framesOf(0)).toEqual([frame(0, 512)]);
+	});
+
+	it("B4: skips the blackout when the last frame is all zero", async () => {
+		const { connection } = await connect();
+		connection.submit(normalizeFrame(frame(0, 30)), []);
+		await settle(connection.shutdown({ blackout: true, timeoutMs: 1000 }));
+		expect(framesOf(0)).toEqual([frame(0, 30)]);
+	});
+
+	it("B10: drains before closing", async () => {
+		const { connection } = await connect();
+		connection.submit(normalizeFrame(frame(1)), []);
+		await settle(connection.shutdown({ blackout: false, timeoutMs: 1000 }));
+		expect(control.log).toEqual([
+			`open:${PATH}`,
+			`write:${PATH}`,
+			`drain:${PATH}`,
+			`close:${PATH}`,
+		]);
+	});
+
+	it("ignores the throttle and stops the keep-alive", async () => {
+		const { connection } = await connect({
+			minIntervalMs: 1000,
+			keepAliveMs: 1000,
+		});
+		connection.submit(normalizeFrame(frame(1)), []);
+		connection.submit(normalizeFrame(frame(2)), []);
+		await tick(0);
+		connection.submit(normalizeFrame(frame(3)), []);
+		const closing = connection.shutdown({ blackout: false, timeoutMs: 1000 });
+		await tick(0);
+		expect(framesOf(0)).toEqual([frame(1), frame(3)]);
+		await settle(closing);
+	});
+
+	it("B6: gives up after timeoutMs, cancels callbacks and closes the port", async () => {
+		const { connection } = await connect();
+		control.hangWrite = true;
+		const { callback, calls } = recorder();
+		connection.submit(normalizeFrame(frame(1)), [callback]);
+		connection.submit(normalizeFrame(frame(2)), [callback]);
+		let result: Error | null | undefined;
+		void connection
+			.shutdown({ blackout: true, timeoutMs: 300 })
+			.then((value) => {
+				result = value;
+			});
+		await tick(299);
+		expect(calls).toEqual([]);
+		await tick(1);
+		await tick(0);
+		expect(result).toBeNull();
+		expect(calls.map((call) => call.error)).toEqual([
+			expect.objectContaining({ code: ErrorCode.canceled }),
+			expect.objectContaining({ code: ErrorCode.canceled }),
+		]);
+		expect(openPorts()).toEqual([]);
+	});
+
+	it("does not report a loss during shutdown and exposes the error", async () => {
+		const { connection, lost } = await connect();
+		control.failWrite = enxio();
+		connection.submit(normalizeFrame(frame(1)), []);
+		const result = await settle(
+			connection.shutdown({ blackout: true, timeoutMs: 1000 }),
+		);
+		expect(result).toBeNull();
+		expect(lost).toEqual([]);
+		expect(connection.lostError?.code).toBe(ErrorCode.disconnected);
+		expect(openPorts()).toEqual([]);
+	});
+
+	it("returns ERR_CLOSE_FAILED when the OS close fails", async () => {
+		const { connection } = await connect();
+		control.failClose = new Error("EIO");
+		const result = await settle(
+			connection.shutdown({ blackout: false, timeoutMs: 1000 }),
+		);
+		expect(result).toBeInstanceOf(UsbProDMXError);
+		expect((result as UsbProDMXError).code).toBe(ErrorCode.closeFailed);
+		expect((result as UsbProDMXError).cause).toBe(control.failClose);
+		// Release the mock port that stayed open.
+		control.failClose = null;
+		await control.ports[0]?.close();
+	});
+});
