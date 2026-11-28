@@ -18,6 +18,7 @@
 | close() | 最後に受理したフレームを書き切ってから閉じる | 「消灯フレーム → close」が合流で捨てられる事故を防ぐ |
 | あとから頼んだブラックアウト | 全 0 フレームを積むか判断する時点までに届いた close 要求（changeOptions の内部 close を含む）のどれかが blackout なら行う（OR）。判断後の要求は採用しない | `close(); close({blackout:true})` などで消灯が書かれない事故を防ぐ（ユーザー選択） |
 | 共有した close の失敗 | 実際の close 失敗 1 回につき `error` イベントは最大 1 回。callback にはそれぞれ渡す | 同じ失敗の二重通知を防ぐ（ユーザー選択） |
+| open の上限時間 | 内部定数 `OPEN_TIMEOUT_MS = 5000`。超えたら `ERR_OPEN_FAILED`（cause は `name: "TimeoutError"` の Error）。公開オプションにはしない | OS の open が返らないと `close()` も完了しないため（ユーザー選択） |
 | close のタイムアウト | フラッシュが `timeoutMs` を超えたらポートは強制的に閉じ、`ERR_CLOSE_TIMEOUT` を close の失敗として通知（Promise は resolve） | 消灯が書けなかった可能性を利用者が知れるようにする（ユーザー決定） |
 | 型付きイベント | `extends EventEmitter<UsbProDMXEvents>` | 実行時コード増なし（@types/node 22 で利用可） |
 
@@ -235,6 +236,9 @@ async #runClose(blackout, timeoutMs, finish): Promise<Error | null> {
 }
 ```
 - `attemptOpen`: `new SerialPort({ path, baudRate, autoOpen: false })` 直後に**外さない** `error` リスナーを付けてから `port.open(cb)`。コンストラクタの throw も open 失敗扱い
+  - `OPEN_TIMEOUT_MS`（5000）以内に open の callback が返らなければ `name: "TimeoutError"`、message `Open did not complete within 5000 ms` の Error で reject（呼び出し側で `ERR_OPEN_FAILED` の cause になる）。再接続の試行でも同じで、失敗した試行として数える
+  - 上限後に遅れて open が成功したら、そのポートを `closePort` で静かに閉じてリークさせない（失敗なら何もしない）
+  - これにより、開いている途中の `close()`（キューで `#runOpen` の後ろに並ぶ）も最長で上限時間までに完了する
 - `#emitSafe`: リスナー例外を `queueMicrotask(() => { throw e; })` で外へ逃がし内部チェーンを壊さない
 - コンストラクタの自動 open: `this.open().catch(err => { if (err.code !== "ERR_CANCELED") queueMicrotask(() => this.emit("error", err)); })`
 
@@ -549,10 +553,11 @@ jobs:
 `test/setup.ts` で `vi.mock("serialport", …)` を 1 か所に置き、`SerialPort` を差し替える（本番コード変更不要）。
 ```ts
 // test/helpers/controllable-binding.ts
-export const control = { openDelayMs: 0, closeDelayMs: 0, failOpen: null, failWrite: null, writeDelayMs: 0, hangWrite: false, failClose: null, ports: [] };
+export const control = { openDelayMs: 0, hangOpen: false, closeDelayMs: 0, failOpen: null, failWrite: null, writeDelayMs: 0, hangWrite: false, failClose: null, ports: [] };
 export const ControllableBinding = {
 	...MockBinding,
 	async open(options) {
+		if (control.hangOpen) return new Promise(() => {});
 		if (control.openDelayMs) await delay(control.openDelayMs);
 		if (control.failOpen) throw control.failOpen;
 		const port = await MockBinding.open(options);
@@ -602,6 +607,7 @@ class SerialPort extends actual.SerialPortMock {
 - L21 open / close / changeOptions を乱数で 200 回、I1・最終状態の整合・未処理例外なし
 - L22 open 失敗（存在しないパス）の保持フレーム callback 内で `open()` → 同期で opening になり新しい試行が走る。デバイスが戻っていれば成功する
 - L23 open 直後の喪失で出た `close` のリスナー内で `open()` → 同期で opening になり開き直す
+- L24 OS の open が返らない（`hangOpen`）と 5000ms で `ERR_OPEN_FAILED`（cause は TimeoutError）、タイマーが残らない。上限後に開いたポート（`openDelayMs: 7000`）は閉じてリークしない。開いている途中の `close()` は上限時間で完了し、`open()` は `ERR_CANCELED`
 
 ### send
 - S1 最初の送信が success、バイト列一致 / S2 同一データは noChange で書き込みなし / S3 1 byte 変更で success
@@ -635,6 +641,7 @@ class SerialPort extends actual.SerialPortMock {
 - R11 `closeDelayMs: 800` でも最初の試行は旧ポート close 完了後に走り成功
 - R12 port の `close` / `error` イベント経由の喪失も同経路、通知 1 回
 - R13 復帰後（復元フレームの書き込み成功で安定）にバックオフがリセット
+- R16 open が返らない再接続試行は 5000ms で失敗扱い（次の `reconnecting` の error は cause が TimeoutError の `ERR_OPEN_FAILED`）
 - R14 `initialDelayMs: 50, maxAttempts: 3` で open は成功するが書き込みが失敗し続けると、遅延が 50 / 100 / 200 と延び、3 回で `ERR_RECONNECT_FAILED`（最後の `close` は `willReconnect:false`）、タイマー・ポートが残らない。最後の `close` のリスナーで `close()` すると `error` は出ない
 - R15 未安定（`maxDelayMs` 未満）の喪失は試行回数を引き継ぐ。`maxDelayMs` 経過または書き込み成功で安定し、次の喪失は attempt 1
 

@@ -207,6 +207,29 @@ describe("automatic reconnection", () => {
 		expect(log.names).toEqual(["open", "close", "reconnecting"]);
 	});
 
+	it("R16: an attempt whose open hangs fails after 5 s", async () => {
+		const created = await openWithFrame({ reconnect: true });
+		const { dmx, log } = created;
+		await unplug(created, false);
+		control.failWrite = null;
+		control.hangOpen = true;
+		await tick(500 + 4999);
+		expect(log.of("reconnecting")).toHaveLength(1);
+		await tick(1);
+		expect(log.of("reconnecting")[1]).toMatchObject({
+			attempt: 2,
+			delayMs: 1000,
+			error: {
+				code: ErrorCode.openFailed,
+				cause: { name: "TimeoutError" },
+			},
+		});
+		control.hangOpen = false;
+		await tick(1000);
+		expect(dmx.state).toBe(PortState.open);
+		expect(framesOf(1)).toEqual([frame(2)]);
+	});
+
 	it("R8: changeOptions() stops reconnecting and opens the new path normally", async () => {
 		const created = await openWithFrame({ reconnect: true });
 		const { dmx, log } = created;

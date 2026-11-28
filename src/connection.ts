@@ -6,6 +6,7 @@ import {
 	closeFailedError,
 	closeTimeoutError,
 	disconnectedError,
+	timeoutError,
 	type UsbProDMXError,
 } from "./errors";
 import { buildPacket, isAllZero } from "./packet";
@@ -19,6 +20,9 @@ const CLOSE_POLL_LIMIT_MS = 1000;
 
 /** Upper bound for an explicit OS close before giving up on its callback. */
 const CLOSE_TIMEOUT_MS = 2000;
+
+/** Upper bound for an OS open before it is treated as failed. */
+export const OPEN_TIMEOUT_MS = 5000;
 
 /**
  * The part of a serialport `SerialPort` used by this library.
@@ -133,6 +137,10 @@ function withTimeout(
  * A permanent `error` listener is attached before opening, so that errors
  * emitted after the caller stopped listening never crash the process.
  * Exceptions thrown by the SerialPort constructor are reported as rejections.
+ *
+ * An open that does not complete within `OPEN_TIMEOUT_MS` is rejected with a
+ * `TimeoutError`. If the OS open succeeds later, the port is closed quietly
+ * so that it does not leak.
  * @param path - Port path.
  * @param baudRate - Baud rate passed to the driver.
  */
@@ -149,7 +157,20 @@ export function attemptOpen(
 			return;
 		}
 		port.on("error", ignore);
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			reject(
+				timeoutError(`Open did not complete within ${OPEN_TIMEOUT_MS} ms`),
+			);
+		}, OPEN_TIMEOUT_MS);
 		port.open((error) => {
+			if (timedOut) {
+				// Nobody waits for this port any more: release it.
+				if (!error) void closePort(port);
+				return;
+			}
+			clearTimeout(timer);
 			if (error) reject(error);
 			else resolve(port);
 		});

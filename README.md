@@ -171,7 +171,7 @@ Sends a frame. `data[0]` is channel 1. The callback is called exactly once, alwa
 Opens the port. Resolves when the port is open. On failure it rejects with a `UsbProDMXError` and does not emit `error`:
 
 - `ERR_NO_PATH`: `path` is empty.
-- `ERR_OPEN_FAILED`: the serial port could not be opened.
+- `ERR_OPEN_FAILED`: the serial port could not be opened, or the operating system did not finish opening it within 5 seconds (the `cause` is then an `Error` whose `name` is `"TimeoutError"`). A port that opens after that limit is closed again right away.
 - `ERR_CANCELED`: `close()` or `changeOptions()` was called before the open finished. This wins even if the open would have failed.
 - `ERR_RECONNECT_FAILED`: it was waiting for a reconnection that gave up.
 
@@ -213,7 +213,7 @@ Writes the frames that were already accepted, optionally writes an all-zero fram
 - `blackout`: write an all-zero frame before closing. Default: the `blackoutOnClose` option.
 - `timeoutMs`: upper bound for writing, blackout and draining, in ms (default `1000`). When it is exceeded, the remaining `send()` callbacks receive `ERR_CANCELED`, the port is closed anyway, and the close is reported as failed with `ERR_CLOSE_TIMEOUT` (the promise still resolves). If the OS close fails as well, that `ERR_CLOSE_FAILED` error is the `cause`. Values that are not finite numbers of 0 or more are ignored, and values above 2147483647 are capped.
 - If the operating system does not finish closing the port within 2 seconds, the close completes with `ERR_CLOSE_FAILED`.
-- While opening: cancels the open. No `open` or `close` event is emitted, and a pending `open()` rejects with `ERR_CANCELED`.
+- While opening: cancels the open. No `open` or `close` event is emitted, and a pending `open()` rejects with `ERR_CANCELED`. If the operating system is still opening the port, the close waits for it, but for no longer than the 5-second limit of an open.
 - While reconnecting: stops reconnecting. No additional `close` event is emitted (it was emitted at the disconnection).
 - Already closing: waits for the same close. `blackout: true` is still adopted (see [Closing and blackout](#closing-and-blackout)); `timeoutMs` of the later call is ignored.
 - Already closed: resolves immediately.
@@ -367,6 +367,7 @@ dmx.on("error", (error) => console.error(error));
 ```
 
 - Only an established connection that is lost unexpectedly is retried. A failed open is not retried, so a wrong path fails fast.
+- An attempt whose open does not finish within 5 seconds counts as a failed attempt.
 - The same path is opened again after 500, 1000, 2000, 4000, 5000, 5000, ... ms (`min(maxDelayMs, initialDelayMs * factor ** (attempt - 1))`).
 - The attempt count and the delay start over only once the reopened port is stable: a write (the restored frame, a new frame or a keep-alive) has succeeded on it, or it stayed open for `maxDelayMs` without being lost. A port lost before that counts as a failed attempt, and the next delay keeps growing. So a port that opens but cannot be written to is not reopened every `initialDelayMs` forever.
 - Events: `close { disconnected: true, willReconnect: true }`, then `reconnecting { attempt: 1, delayMs: 500 }`, `reconnecting { attempt: 2, ... }`, ..., and finally `open { reconnected: true }`.

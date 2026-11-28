@@ -9,6 +9,8 @@ import type { SerialPortMock } from "serialport";
 export interface Control {
 	/** Delay of every open, in milliseconds. */
 	openDelayMs: number;
+	/** When true, opens never complete. */
+	hangOpen: boolean;
 	/** Delay of every close, in milliseconds. The port stays locked meanwhile. */
 	closeDelayMs: number;
 	/** When set, every open fails with this error (the device is absent). */
@@ -33,6 +35,7 @@ export interface Control {
 function createControl(): Control {
 	return {
 		openDelayMs: 0,
+		hangOpen: false,
 		closeDelayMs: 0,
 		failOpen: null,
 		failWrite: null,
@@ -84,6 +87,7 @@ export function enoent(): Error {
 export const ControllableBinding: MockBindingInterface = {
 	...MockBinding,
 	async open(options) {
+		if (control.hangOpen) return new Promise<never>(() => {});
 		if (control.openDelayMs > 0) await delay(control.openDelayMs);
 		if (control.failOpen) throw control.failOpen;
 		const port = await MockBinding.open(options);

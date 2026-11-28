@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ErrorCode, PortState, SendStatus } from "../src/enums";
 import { UsbProDMXError } from "../src/errors";
 import type { CloseCallback } from "../src/types";
@@ -177,6 +177,72 @@ describe("open", () => {
 			cause: control.failOpen,
 		});
 		await tick(0);
+		expect(dmx.state).toBe(PortState.closed);
+		expect(log.entries).toEqual([]);
+	});
+});
+
+describe("open time limit", () => {
+	it("L24: fails an OS open that takes longer than 5 s", async () => {
+		control.hangOpen = true;
+		const { dmx, log } = createDmx({ autoOpen: false });
+		let error: unknown;
+		void dmx.open().catch((reason: unknown) => {
+			error = reason;
+		});
+		await tick(4999);
+		expect(error).toBeUndefined();
+		expect(dmx.state).toBe(PortState.opening);
+		await tick(1);
+		expect(error).toBeInstanceOf(UsbProDMXError);
+		expect(error).toMatchObject({
+			code: ErrorCode.openFailed,
+			message: `Failed to open port "${PATH}": Open did not complete within 5000 ms`,
+			cause: {
+				name: "TimeoutError",
+				message: "Open did not complete within 5000 ms",
+			},
+		});
+		expect(dmx.state).toBe(PortState.closed);
+		expect(log.entries).toEqual([]);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("L24: closes a port that opens after the time limit", async () => {
+		control.openDelayMs = 7000;
+		const { dmx, log } = createDmx();
+		await tick(5000);
+		expect(log.errors[0]).toMatchObject({
+			code: ErrorCode.openFailed,
+			cause: { name: "TimeoutError" },
+		});
+		await tick(2000);
+		expect(control.log).toEqual([`open:${PATH}`, `close:${PATH}`]);
+		await tick(0);
+		expect(openPorts()).toEqual([]);
+		expect(dmx.state).toBe(PortState.closed);
+		expect(log.names).toEqual(["error"]);
+		// The path is free again.
+		control.openDelayMs = 0;
+		await settle(dmx.open());
+		expect(openPorts()).toEqual([PATH]);
+	});
+
+	it("L24: close() during a hanging open completes by the time limit", async () => {
+		control.hangOpen = true;
+		const { dmx, log } = createDmx({ autoOpen: false });
+		const opening = rejection(dmx.open());
+		await tick(1000);
+		let closed = false;
+		void dmx.close().then(() => {
+			closed = true;
+		});
+		expect(dmx.state).toBe(PortState.closing);
+		await tick(3999);
+		expect(closed).toBe(false);
+		await tick(1);
+		expect(closed).toBe(true);
+		expect(await opening).toMatchObject({ code: ErrorCode.canceled });
 		expect(dmx.state).toBe(PortState.closed);
 		expect(log.entries).toEqual([]);
 	});

@@ -170,7 +170,7 @@ type SendCallback = (status: SendStatus, message?: string, error?: Error) => voi
 ポートを開きます。開いたら resolve します。失敗すると `UsbProDMXError` で reject し、`error` イベントは出しません。
 
 - `ERR_NO_PATH`: `path` が空。
-- `ERR_OPEN_FAILED`: シリアルポートを開けなかった。
+- `ERR_OPEN_FAILED`: シリアルポートを開けなかった。または OS が 5 秒以内に開き終えなかった（このときの `cause` は `name` が `"TimeoutError"` の `Error`）。その後に開けたポートはすぐに閉じます。
 - `ERR_CANCELED`: open が終わる前に `close()` か `changeOptions()` が呼ばれた。その後 open が失敗した場合も、こちらになります。
 - `ERR_RECONNECT_FAILED`: 待っていた再接続が断念された。
 
@@ -212,7 +212,7 @@ type CloseCallback = (error?: Error | null) => void;
 - `blackout`: 閉じる前に全 0 のフレームを書きます。既定値は `blackoutOnClose` オプションです。
 - `timeoutMs`: 書き切り・ブラックアウト・drain 全体の上限（ms、既定 `1000`）。超えると、残っている `send()` の callback は `ERR_CANCELED` を受け取り、ポートはそのまま閉じ、close は `ERR_CLOSE_TIMEOUT` の失敗として通知します（Promise は resolve します）。続く OS の close も失敗した場合は、その `ERR_CLOSE_FAILED` が `cause` に入ります。0 以上の有限の数でない値は無視し、2147483647 を超える値は 2147483647 に丸めます。
 - OS がポートを 2 秒以内に閉じ終えなければ、`ERR_CLOSE_FAILED` で完了します。
-- 開いている途中: open を取り消します。`open` / `close` イベントは出さず、待っている `open()` は `ERR_CANCELED` で reject します。
+- 開いている途中: open を取り消します。`open` / `close` イベントは出さず、待っている `open()` は `ERR_CANCELED` で reject します。OS がまだポートを開いている最中なら close はそれを待ちますが、待つのは open の上限の 5 秒までです。
 - 再接続中: 再接続を止めます。`close` イベントは切断時に出しているので、もう一度は出しません。
 - 閉じている途中: 進行中の close の完了を待ちます。`blackout: true` は採用します（[close とブラックアウト](#close-とブラックアウト)を参照）。あとから渡した `timeoutMs` は無視します。
 - 閉じているとき: すぐに resolve します。
@@ -366,6 +366,7 @@ dmx.on("error", (error) => console.error(error));
 ```
 
 - 再試行するのは、一度開いた接続を予期せず失ったときだけです。open の失敗は再試行しないので、パスの間違いはすぐに分かります。
+- 5 秒以内に開き終えなかった試行は、失敗した試行として数えます。
 - 同じパスを 500、1000、2000、4000、5000、5000、…ms の間隔で開き直します（`min(maxDelayMs, initialDelayMs * factor ** (attempt - 1))`）。
 - 試行回数と間隔が最初に戻るのは、開き直したポートが安定してからです。安定とは、そのポートで書き込み（復元したフレーム、新しいフレーム、keep-alive のいずれか）が成功するか、失わずに `maxDelayMs` だけ開いたままになることです。その前に失うと失敗した試行として数え、次の間隔も延びていきます。開けても書き込めないポートを、`initialDelayMs` 間隔で延々と開き直し続けることはありません。
 - イベントは `close { disconnected: true, willReconnect: true }`、`reconnecting { attempt: 1, delayMs: 500 }`、`reconnecting { attempt: 2, ... }`、…、最後に `open { reconnected: true }` の順に出ます。

@@ -26,6 +26,18 @@ function describe(cause: unknown): string {
 	return cause instanceof Error ? cause.message : String(cause);
 }
 
+/**
+ * Creates the `cause` of a failure detected by a time limit. It is a plain
+ * Error whose `name` is `"TimeoutError"`, so that it can be told apart from
+ * errors reported by serialport.
+ * @param message - Description of what did not complete in time.
+ */
+export function timeoutError(message: string): Error {
+	const error = new Error(message);
+	error.name = "TimeoutError";
+	return error;
+}
+
 /** Creates the error for `open()` without a port path. */
 export function noPathError(): UsbProDMXError {
 	return new UsbProDMXError(ErrorCode.noPath, "No port path is set.");
