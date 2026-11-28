@@ -48,6 +48,11 @@ export const ErrorCode = {
 	reconnectFailed: "ERR_RECONNECT_FAILED",
 	/** The serial port reported an error while closing. */
 	closeFailed: "ERR_CLOSE_FAILED",
+	/**
+	 * `close()` could not write the pending frames, the blackout frame and
+	 * the driver buffer within `timeoutMs`; the port was closed anyway.
+	 */
+	closeTimeout: "ERR_CLOSE_TIMEOUT",
 } as const;
 
 /** Machine-readable codes carried by `UsbProDMXError`. */

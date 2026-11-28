@@ -339,7 +339,8 @@ describe("Connection shutdown", () => {
 		expect(calls).toEqual([]);
 		await tick(1);
 		await tick(0);
-		expect(result).toBeNull();
+		expect(result).toBeInstanceOf(UsbProDMXError);
+		expect((result as UsbProDMXError).code).toBe(ErrorCode.closeTimeout);
 		expect(calls.map((call) => call.error)).toEqual([
 			expect.objectContaining({ code: ErrorCode.canceled }),
 			expect.objectContaining({ code: ErrorCode.canceled }),

@@ -114,3 +114,19 @@ export function closeFailedError(cause: unknown): UsbProDMXError {
 		{ cause },
 	);
 }
+
+/**
+ * Creates the error for a close whose flushing exceeded its time limit.
+ * @param timeoutMs - Time limit of the close, in milliseconds.
+ * @param cause - Error of the OS close that followed, if it failed too.
+ */
+export function closeTimeoutError(
+	timeoutMs: number,
+	cause?: Error,
+): UsbProDMXError {
+	return new UsbProDMXError(
+		ErrorCode.closeTimeout,
+		`Pending frames were not written within ${timeoutMs} ms; the port was closed anyway.`,
+		cause ? { cause } : undefined,
+	);
+}

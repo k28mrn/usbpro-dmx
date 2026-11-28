@@ -4,6 +4,7 @@ import { SendStatus } from "./enums";
 import {
 	canceledError,
 	closeFailedError,
+	closeTimeoutError,
 	disconnectedError,
 	type UsbProDMXError,
 } from "./errors";
@@ -305,18 +306,25 @@ export class Connection {
 	/**
 	 * Writes all accepted frames (and a blackout frame when requested), waits
 	 * for the driver to drain and closes the port. Never rejects.
+	 *
+	 * When flushing exceeds `timeoutMs`, the outstanding callbacks receive
+	 * `ERR_CANCELED`, the port is closed anyway and the result is
+	 * `ERR_CLOSE_TIMEOUT`. The timeout always happens before the OS close, so
+	 * a close failure that follows it becomes its `cause`.
 	 * @param options - Blackout and timeout.
 	 * @returns `null` on success, or the close error.
 	 */
 	async shutdown(options: ShutdownOptions): Promise<Error | null> {
 		this.#stopping = true;
 		this.#clearTimers();
+		let timedOut = false;
 		if (!this.#lost && !this.#released) {
 			const finished = await withTimeout(
 				this.#flush(options.blackout),
 				options.timeoutMs,
 			);
 			if (!finished) {
+				timedOut = true;
 				this.#abandon(
 					canceledError("close() timed out before the frame was written."),
 				);
@@ -325,10 +333,13 @@ export class Connection {
 		this.#released = true;
 		this.#clearTimers();
 		if (this.#lost) {
+			// A loss ends the flush early, so it never coincides with a timeout.
 			await this.dispose();
 			return null;
 		}
-		return closePort(this.#port);
+		const closeError = await closePort(this.#port);
+		if (!timedOut) return closeError;
+		return closeTimeoutError(options.timeoutMs, closeError ?? undefined);
 	}
 
 	/**

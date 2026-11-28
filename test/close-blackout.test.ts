@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ErrorCode, PortState, SendStatus } from "../src/enums";
+import { UsbProDMXError } from "../src/errors";
 import type { CloseCallback } from "../src/types";
 import { control, enoent, enxio } from "./helpers/controllable-binding";
 import {
@@ -82,33 +83,41 @@ describe("blackout", () => {
 		expect(b.calls[0]?.status).toBe(SendStatus.success);
 	});
 
-	it("B6: gives up after timeoutMs, cancels callbacks and closes the port", async () => {
-		const { dmx, log } = await openDmx();
-		control.hangWrite = true;
-		const a = send(dmx, frame(1));
-		const b = send(dmx, frame(2));
-		let resolved = false;
-		const calls: (Error | null | undefined)[] = [];
-		void dmx
-			.close({ blackout: true, timeoutMs: 200 }, (error) => calls.push(error))
-			.then(() => {
-				resolved = true;
-			});
-		await tick(199);
-		expect(resolved).toBe(false);
-		await tick(1);
-		await tick(0);
-		expect(resolved).toBe(true);
-		expect(calls).toEqual([null]);
-		expect(a.calls[0]?.error).toMatchObject({ code: ErrorCode.canceled });
-		expect(b.calls[0]?.error).toMatchObject({ code: ErrorCode.canceled });
-		expect(openPorts()).toEqual([]);
-		expect(dmx.state).toBe(PortState.closed);
-		expect(log.names).toEqual(["open", "close"]);
-	});
+	for (const blackout of [true, false]) {
+		it(`B6: gives up after timeoutMs with ERR_CLOSE_TIMEOUT (blackout: ${blackout})`, async () => {
+			const { dmx, log } = await openDmx();
+			control.hangWrite = true;
+			const a = send(dmx, frame(1));
+			const b = send(dmx, frame(2));
+			let resolved = false;
+			const calls: (Error | null | undefined)[] = [];
+			void dmx
+				.close({ blackout, timeoutMs: 200 }, (error) => calls.push(error))
+				.then(() => {
+					resolved = true;
+				});
+			await tick(199);
+			expect(resolved).toBe(false);
+			expect(calls).toEqual([]);
+			await tick(1);
+			await tick(0);
+			expect(resolved).toBe(true);
+			expect(calls).toHaveLength(1);
+			expect(calls[0]).toBeInstanceOf(UsbProDMXError);
+			expect(calls[0]).toMatchObject({ code: ErrorCode.closeTimeout });
+			expect(calls[0]?.message).toContain("200 ms");
+			expect(calls[0]?.cause).toBeUndefined();
+			expect(a.calls[0]?.error).toMatchObject({ code: ErrorCode.canceled });
+			expect(b.calls[0]?.error).toMatchObject({ code: ErrorCode.canceled });
+			expect(openPorts()).toEqual([]);
+			expect(dmx.state).toBe(PortState.closed);
+			// The callback receives the error, so no error event is emitted.
+			expect(log.names).toEqual(["open", "close"]);
+		});
+	}
 
-	it("B6: uses 1000 ms when timeoutMs is omitted", async () => {
-		const { dmx } = await openDmx();
+	it("B6: uses 1000 ms when timeoutMs is omitted and emits error without a callback", async () => {
+		const { dmx, log } = await openDmx();
 		control.hangWrite = true;
 		send(dmx, frame(1));
 		let resolved = false;
@@ -120,6 +129,41 @@ describe("blackout", () => {
 		await tick(1);
 		await tick(0);
 		expect(resolved).toBe(true);
+		expect(log.names).toEqual(["open", "close", "error"]);
+		expect(log.errors[0]).toMatchObject({ code: ErrorCode.closeTimeout });
+	});
+
+	it("B6: changeOptions() reports a timed-out close with the error event", async () => {
+		const { dmx, log } = await openDmx();
+		control.hangWrite = true;
+		send(dmx, frame(1));
+		const changing = dmx.changeOptions({ path: PATH_B });
+		control.hangWrite = false;
+		await settle(changing);
+		expect(dmx.state).toBe(PortState.open);
+		expect(log.names).toEqual(["open", "close", "error", "open"]);
+		expect(log.errors[0]).toMatchObject({ code: ErrorCode.closeTimeout });
+		expect(openPorts()).toEqual([PATH_B]);
+	});
+
+	it("B6: a close failure after the timeout becomes its cause", async () => {
+		const { dmx, log } = await openDmx();
+		control.hangWrite = true;
+		control.failClose = new Error("EIO");
+		send(dmx, frame(1));
+		const calls: (Error | null | undefined)[] = [];
+		await settle(dmx.close({ timeoutMs: 100 }, (error) => calls.push(error)));
+		expect(calls).toHaveLength(1);
+		expect(calls[0]).toMatchObject({
+			code: ErrorCode.closeTimeout,
+			cause: {
+				code: ErrorCode.closeFailed,
+				cause: control.failClose,
+			},
+		});
+		expect(log.errors).toEqual([]);
+		control.failClose = null;
+		await control.ports[0]?.close();
 	});
 
 	it("B7: does not black out while opening", async () => {

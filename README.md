@@ -211,7 +211,7 @@ Writes the frames that were already accepted, optionally writes an all-zero fram
 
 - The promise always resolves; it never rejects. The callback receives `null` on success and the error on failure. Without a callback, a failure is emitted as an `error` event.
 - `blackout`: write an all-zero frame before closing. Default: the `blackoutOnClose` option.
-- `timeoutMs`: upper bound for writing, blackout and draining, in ms (default `1000`). When it is exceeded, the remaining `send()` callbacks receive `ERR_CANCELED` and the port is closed anyway. Values that are not finite numbers of 0 or more are ignored, and values above 2147483647 are capped.
+- `timeoutMs`: upper bound for writing, blackout and draining, in ms (default `1000`). When it is exceeded, the remaining `send()` callbacks receive `ERR_CANCELED`, the port is closed anyway, and the close is reported as failed with `ERR_CLOSE_TIMEOUT` (the promise still resolves). If the OS close fails as well, that `ERR_CLOSE_FAILED` error is the `cause`. Values that are not finite numbers of 0 or more are ignored, and values above 2147483647 are capped.
 - If the operating system does not finish closing the port within 2 seconds, the close completes with `ERR_CLOSE_FAILED`.
 - While opening: cancels the open. No `open` or `close` event is emitted, and a pending `open()` rejects with `ERR_CANCELED`.
 - While reconnecting: stops reconnecting. No additional `close` event is emitted (it was emitted at the disconnection).
@@ -262,6 +262,7 @@ Every error is a `UsbProDMXError` with a `code` (see `ErrorCode`) and, where use
 | `ERR_CANCELED` | `canceled` | `open()` and held `send()` callbacks interrupted by `close()` or `changeOptions()`; frames not written before the `close()` timeout |
 | `ERR_RECONNECT_FAILED` | `reconnectFailed` | `error` event after `maxAttempts` failed reconnect attempts, and `open()` calls that were waiting for the reconnection |
 | `ERR_CLOSE_FAILED` | `closeFailed` | `close()` callback, or the `error` event when no callback is given (also when the OS close takes longer than 2 seconds) |
+| `ERR_CLOSE_TIMEOUT` | `closeTimeout` | `close()` callback, or the `error` event when no callback is given (also for the close inside `changeOptions()`): writing, blackout and draining exceeded `timeoutMs`, and the port was closed anyway |
 
 ```js
 import { ErrorCode, SendStatus, UsbProDMXError } from "usbpro-dmx";
@@ -388,7 +389,7 @@ The DMX USB Pro keeps outputting the last frame after the port is closed, and ev
 await dmx.close({ blackout: true });
 ```
 
-- Order: frames already accepted, then an all-zero frame, then draining, then closing. The whole sequence is limited by `timeoutMs` (default 1000 ms).
+- Order: frames already accepted, then an all-zero frame, then draining, then closing. Everything before closing is limited by `timeoutMs` (default 1000 ms). When the limit is exceeded, the port is closed anyway, possibly without the blackout, and the close reports `ERR_CLOSE_TIMEOUT`.
 - The all-zero frame has as many channels as the last frame (512 if nothing was sent). It is skipped when the last frame is already all zero.
 - A blackout is written only when the port is open, not while opening or reconnecting.
 - `blackoutOnClose: true` makes it the default for `close()`. `close({ blackout: false })` overrides it. `changeOptions()` follows the previous `blackoutOnClose`.

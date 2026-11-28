@@ -210,7 +210,7 @@ type CloseCallback = (error?: Error | null) => void;
 
 - Promise は必ず resolve し、reject しません。callback は成功で `null`、失敗でそのエラーを受け取ります。callback がないときの失敗は `error` イベントで通知します。
 - `blackout`: 閉じる前に全 0 のフレームを書きます。既定値は `blackoutOnClose` オプションです。
-- `timeoutMs`: 書き切り・ブラックアウト・drain 全体の上限（ms、既定 `1000`）。超えると、残っている `send()` の callback は `ERR_CANCELED` を受け取り、ポートはそのまま閉じます。0 以上の有限の数でない値は無視し、2147483647 を超える値は 2147483647 に丸めます。
+- `timeoutMs`: 書き切り・ブラックアウト・drain 全体の上限（ms、既定 `1000`）。超えると、残っている `send()` の callback は `ERR_CANCELED` を受け取り、ポートはそのまま閉じ、close は `ERR_CLOSE_TIMEOUT` の失敗として通知します（Promise は resolve します）。続く OS の close も失敗した場合は、その `ERR_CLOSE_FAILED` が `cause` に入ります。0 以上の有限の数でない値は無視し、2147483647 を超える値は 2147483647 に丸めます。
 - OS がポートを 2 秒以内に閉じ終えなければ、`ERR_CLOSE_FAILED` で完了します。
 - 開いている途中: open を取り消します。`open` / `close` イベントは出さず、待っている `open()` は `ERR_CANCELED` で reject します。
 - 再接続中: 再接続を止めます。`close` イベントは切断時に出しているので、もう一度は出しません。
@@ -261,6 +261,7 @@ process.once("SIGTERM", () => close({ blackout: true }));
 | `ERR_CANCELED` | `canceled` | `close()` や `changeOptions()` で中断された `open()` と保持中の `send()` の callback。`close()` のタイムアウトまでに書けなかったフレーム |
 | `ERR_RECONNECT_FAILED` | `reconnectFailed` | 再接続が `maxAttempts` 回失敗したときの `error` イベントと、再接続を待っていた `open()` |
 | `ERR_CLOSE_FAILED` | `closeFailed` | `close()` の callback。callback がなければ `error` イベント（OS の close が 2 秒を超えた場合も含む） |
+| `ERR_CLOSE_TIMEOUT` | `closeTimeout` | `close()` の callback。callback がなければ `error` イベント（`changeOptions()` の中の close も含む）。書き切り・ブラックアウト・drain が `timeoutMs` を超え、ポートをそのまま閉じた |
 
 ```js
 import { ErrorCode, SendStatus, UsbProDMXError } from "usbpro-dmx";
@@ -387,7 +388,7 @@ DMX USB Pro は、ポートを閉じたあとも、プロセスが終了した�
 await dmx.close({ blackout: true });
 ```
 
-- 受け付け済みのフレーム → 全 0 のフレーム → drain → close の順に行います。全体の上限は `timeoutMs`（既定 1000ms）です。
+- 受け付け済みのフレーム → 全 0 のフレーム → drain → close の順に行います。close の前までの上限は `timeoutMs`（既定 1000ms）です。超えるとブラックアウトが済んでいなくてもポートを閉じ、close は `ERR_CLOSE_TIMEOUT` を通知します。
 - 全 0 のフレームの ch 数は、直前のフレームと同じです（まだ送っていなければ 512）。直前のフレームがすでに全 0 なら書きません。
 - ブラックアウトは open 中だけ行います。開いている途中や再接続中には行いません。
 - `blackoutOnClose: true` で `close()` の既定になります。`close({ blackout: false })` で打ち消せます。`changeOptions()` は変更前の `blackoutOnClose` に従います。

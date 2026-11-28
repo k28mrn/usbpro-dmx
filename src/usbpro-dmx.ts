@@ -262,8 +262,10 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	 * frame is written last, because the widget keeps outputting the last
 	 * frame after the port closes. It is written only from the open state.
 	 *
-	 * The returned promise never rejects. A close error goes to the callback,
-	 * or to the `error` event when no callback is given.
+	 * The returned promise never rejects. A close error (`ERR_CLOSE_FAILED`,
+	 * or `ERR_CLOSE_TIMEOUT` when flushing exceeded `timeoutMs` and the port
+	 * was closed anyway) goes to the callback, or to the `error` event when
+	 * no callback is given.
 	 */
 	close: CloseMethod = (first?: unknown, second?: unknown): Promise<void> => {
 		const request = parseCloseArgs(

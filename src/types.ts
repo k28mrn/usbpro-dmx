@@ -86,14 +86,16 @@ export interface CloseOptions {
 	blackout?: boolean;
 	/**
 	 * Upper bound for flushing pending frames, the blackout frame and the
-	 * driver buffer, in milliseconds. Default: `1000`.
+	 * driver buffer, in milliseconds. Default: `1000`. When it is exceeded,
+	 * the port is closed anyway and the close reports `ERR_CLOSE_TIMEOUT`.
 	 */
 	timeoutMs?: number;
 }
 
 /**
  * Callback of `close()`.
- * @param error - `null` on success, otherwise the close error.
+ * @param error - `null` on success, otherwise the close error
+ * (`ERR_CLOSE_FAILED` or `ERR_CLOSE_TIMEOUT`).
  */
 export type CloseCallback = (error?: Error | null) => void;
 
