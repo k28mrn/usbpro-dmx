@@ -2,7 +2,17 @@
 	"extends": "../tsconfig.json",
 	"compilerOptions": {
 		"module": "Preserve",
-		"moduleResolution": "Bundler"
+		"moduleResolution": "Bundler",
+		// These serialport packages ship types only for their CommonJS entry,
+		// which the "import" condition of Bundler resolution does not reach.
+		"paths": {
+			"@serialport/binding-mock": [
+				"../node_modules/@serialport/binding-mock/dist/index.d.ts"
+			],
+			"@serialport/bindings-interface": [
+				"../node_modules/@serialport/bindings-interface/dist/index.d.ts"
+			]
+		}
 	},
 	"include": ["./**/*.ts", "../src/**/*.ts", "../vitest.config.mts"]
 }
