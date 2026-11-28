@@ -1,0 +1,675 @@
+# usbpro-dmx 設計書
+
+> 0.1.0 実装時の正本仕様。将来のメンテナンス・artnet-dmx へのバックポート時に参照する。npm パッケージには含めない。
+
+
+## A0. 主要判断
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| keep-alive | 既定 ON、1000ms | 静止シーンで write が出ず抜線に気づけないため。負荷は 518 B/s |
+| 自動再接続 | 既定 OFF | 参照を捨てたインスタンスが裏で再試行し、新インスタンスとポートを奪い合う事故を防ぐ |
+| 再接続方法 | 同一パスへの open 再試行。500ms → ×2 → 上限 5000ms、回数無制限 | 列挙ポーリングは macOS で `tty.*` / `cu.*` 不一致の恐れ |
+| minIntervalMs | 既定 0 | 書き込み中の合流だけで Node 側キューは 1 フレームに収まる |
+| 追い越されたフレームの callback | 後続 write の結果で確定。`SendStatus` は 3 値のまま | artnet-dmx と callback 型を共用するため |
+| callback | 常に非同期（queueMicrotask） | 再入による状態破壊を防ぐ |
+| 抜線の通知 | `close` イベントのみ（`error` は出さない） | 抜線は通常運用の事象。`error` はリスナーなしでプロセスが落ちる |
+| close() | 最後に受理したフレームを書き切ってから閉じる | 「消灯フレーム → close」が合流で捨てられる事故を防ぐ |
+| 型付きイベント | `extends EventEmitter<UsbProDMXEvents>` | 実行時コード増なし（@types/node 22 で利用可） |
+
+## A1. 公開 API
+
+### export（`src/index.ts`）
+```ts
+export { UsbProDMX } from "./usbpro-dmx";
+export { ErrorCode, PortState, SendStatus } from "./enums";
+export { UsbProDMXError } from "./errors";
+export { DEFAULT_BAUD_RATE, MAX_CHANNELS, MIN_CHANNELS } from "./constants"; // 250000 / 512 / 24
+export type {
+	CloseCallback, CloseEvent, CloseOptions, OpenEvent, OptionsProps, PortInfo,
+	ReconnectingEvent, ReconnectOptions, SendCallback, SendProps, UsbProDMXEvents,
+} from "./types";
+```
+
+### enums / errors
+```ts
+export const SendStatus = { noChange: "noChange", success: "success", error: "error" } as const;
+export const PortState = { closed: "closed", opening: "opening", open: "open", closing: "closing", reconnecting: "reconnecting" } as const;
+export const ErrorCode = {
+	noPath: "ERR_NO_PATH", openFailed: "ERR_OPEN_FAILED", notOpen: "ERR_NOT_OPEN",
+	invalidData: "ERR_INVALID_DATA", invalidUniverse: "ERR_INVALID_UNIVERSE",
+	disconnected: "ERR_DISCONNECTED", canceled: "ERR_CANCELED",
+	reconnectFailed: "ERR_RECONNECT_FAILED", closeFailed: "ERR_CLOSE_FAILED",
+} as const;
+// それぞれ `export type X = (typeof X)[keyof typeof X]`
+export class UsbProDMXError extends Error {
+	readonly code: ErrorCode; // name は "UsbProDMXError"
+	constructor(code: ErrorCode, message: string, options?: { cause?: unknown });
+}
+```
+
+### types
+```ts
+export interface ReconnectOptions {
+	initialDelayMs?: number; // 500
+	maxDelayMs?: number;     // 5000
+	factor?: number;         // 2
+	maxAttempts?: number;    // Infinity（連続失敗の上限）
+}
+export interface OptionsProps {
+	path?: string;                          // ""
+	baudRate?: number;                      // 250000（FTDI 仮想 COM のダミー値。JSDoc に明記）
+	autoOpen?: boolean;                     // true
+	minIntervalMs?: number;                 // 0
+	keepAliveMs?: number;                   // 1000（0 で無効）
+	reconnect?: boolean | ReconnectOptions; // false
+	blackoutOnClose?: boolean;              // false
+}
+export type SendCallback = (status: SendStatus, message?: string, error?: Error) => void;
+export interface SendProps { universe?: number; data: Uint8Array; callback?: SendCallback; }
+export interface CloseOptions { blackout?: boolean; timeoutMs?: number; } // timeoutMs 既定 1000
+export type CloseCallback = (error?: Error | null) => void;               // 成功時は必ず null
+export interface OpenEvent { reconnected: boolean; }
+export interface CloseEvent { disconnected: boolean; willReconnect: boolean; error?: Error; }
+export interface ReconnectingEvent { attempt: number; delayMs: number; error: Error; }
+export interface UsbProDMXEvents {
+	open: [event: OpenEvent];
+	close: [event: CloseEvent];
+	reconnecting: [event: ReconnectingEvent];
+	error: [error: Error];
+}
+/** serialport の PortInfo と同形。公開型を peer の型に依存させないため自前定義 */
+export interface PortInfo {
+	path: string; manufacturer?: string; serialNumber?: string; pnpId?: string;
+	locationId?: string; productId?: string; vendorId?: string;
+}
+```
+
+### クラス
+```ts
+export declare class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
+	static list(): Promise<PortInfo[]>;   // SerialPort.list() の素通し
+	constructor(options?: OptionsProps);  // 不正オプションは同期 throw
+	get state(): PortState;
+	get isOpen(): boolean;                // state === "open"
+	get path(): string;
+	open: () => Promise<void>;
+	close: {
+		(callback?: CloseCallback): Promise<void>;
+		(options: CloseOptions, callback?: CloseCallback): Promise<void>;
+	};
+	changeOptions: (options: OptionsProps) => Promise<void>;
+	send(props: SendProps): void;
+}
+```
+- `open` / `close` / `changeOptions` はアロー関数プロパティ（束縛済み）、`send` はプロトタイプメソッド（artnet-dmx と同構成）
+- `import { EventEmitter } from "node:events"`（named import）
+
+### オプション検証（`src/options.ts`）
+- `undefined` のキーは未指定扱い。`changeOptions` は現在値へマージ（`reconnect` は丸ごと置換）
+- 不正値は `TypeError` / `RangeError` を同期 throw（SerialPort コンストラクタの throw 経路を塞ぐ）
+  - path: string / baudRate: 正の整数 / minIntervalMs・keepAliveMs: 0 以上の有限数 / initialDelayMs: ≥1 / maxDelayMs: ≥initialDelayMs / factor: ≥1 / maxAttempts: ≥1 の整数 or Infinity
+
+### メソッド・イベントの契約
+| メソッド | 完了 | 失敗 |
+|---|---|---|
+| コンストラクタの自動 open | `open` イベント | `error` イベント |
+| `open()` | resolve | reject（`error` は出さない） |
+| `close()` | Promise（reject しない）+ callback | callback の err。callback なしなら `error` イベント |
+| `changeOptions()` | Promise（reject しない） | 再 open 失敗は `error` イベント |
+| `send()` | callback（1 回、常に非同期） | callback のみ（throw / emit しない） |
+
+| イベント | 発火条件 |
+|---|---|
+| `open` | open 状態に入ったとき |
+| `close` | open 状態を抜けたとき（1 回だけ） |
+| `reconnecting` | 再接続試行を予約するたび |
+| `error` | 上表の経路 + 再接続断念（`ERR_RECONNECT_FAILED`）のみ |
+
+## A2. 状態機械
+
+状態: `closed` / `opening` / `open` / `closing` / `reconnecting`（試行中も reconnecting）
+
+### 表 A: 公開メソッド × 状態
+| 状態 | open() | close() | changeOptions() | send() |
+|---|---|---|---|---|
+| closed | opening へ（同期遷移） | 即 resolve、イベントなし | 適用。autoOpen かつ path ありなら opening へ | error `ERR_NOT_OPEN` |
+| opening | 同じ Promise を返す | open を取り消す。`open`/`close` は出さずポートを閉じて closed。`open()` は `ERR_CANCELED` で reject | 取り消してから適用・開き直す | 最新 1 フレームを保持（callback も保持） |
+| open | 即 resolve | closing（同期）→ フラッシュ →（blackout）→ drain → OS close → closed、`close` emit | close と同じ手順の後に開き直す（`close` → `open`） | パイプラインへ |
+| closing | close 完了後に open（待ち行列） | 進行中の close を共有 | close 完了後に実行 | 後ろに open が積まれていれば保持、なければ error |
+| reconnecting | 次の再接続成功で resolve、停止時は reject | 再接続を止めて closed（`close` は切断時に emit 済みなので出さない） | 再接続を止めて適用し通常 open | フレームは保持、callback は即 error `ERR_NOT_OPEN` |
+
+### 表 B: 内部イベント × 状態
+| 状態 | 事象 | 遷移 | emit |
+|---|---|---|---|
+| opening | open 成功 | open | `open {reconnected:false}`、保持フレームを書く |
+| opening | open 失敗 | closed | メソッド契約どおり。保持中 callback は error `ERR_OPEN_FAILED` |
+| open | ポート喪失（write 失敗 / port の close・error） | 再接続有効→reconnecting、無効→closed | `close {disconnected:true, willReconnect, error}`、続けて `reconnecting {attempt:1}` |
+| reconnecting | 試行成功 | open | `open {reconnected:true}`、最新フレームを自動で書く |
+| reconnecting | 試行失敗（残りあり） | reconnecting | `reconnecting {attempt:n+1, delayMs, error}` |
+| reconnecting | 試行失敗（上限到達） | closed | `error`（`ERR_RECONNECT_FAILED`、cause 付き） |
+| closing | フラッシュ中に喪失 | closing 続行 → closed | `close {disconnected:false, willReconnect:false, error}` |
+
+### 不変条件
+- I1: `open` と `close` は必ず交互（open が先）
+- I2: send callback は必ず 1 回、非同期
+- I3: 状態更新をすべて終えてから emit / callback
+- I4: `close()` resolve 後はタイマーが残らず、同じパスを即 open できる
+
+### 内部構成（推奨）
+ライフサイクル操作（open / close / changeOptions / 再接続試行 / 喪失ポートの後始末）は 1 本の Promise チェーンで直列実行。
+```ts
+#state: PortState = "closed";
+#route: "reject" | "hold" | "conn" | "retain" = "reject"; // send の行き先
+#conn: Connection | null = null;       // open 状態のときだけ非 null
+#held: { frame: Uint8Array; callbacks: SendCallback[] } | null = null;
+#epoch = 0;                            // close() / changeOptions() 呼び出しごとに ++
+#chain: Promise<void> = Promise.resolve();
+#queued: "open" | "close" | null = null;
+#openP: Promise<void> | null = null;
+#closeP: Promise<Error | null> | null = null;
+#rc: { attempt: number; timer: NodeJS.Timeout | null; waiters: Deferred[] } | null = null;
+```
+**呼び出し時に同期で行うこと**
+- `open()`: path 空→reject `ERR_NO_PATH` / `#queued==="open"`→`#openP` / 待ち行列空で open→resolve、reconnecting→waiter / それ以外は `#route="hold"`、closed なら `#state="opening"`、epoch を控えて `#runOpen(epoch)` を積む
+- `close()`: `#epoch++`、`#held` 破棄（callback は `ERR_CANCELED`）、再接続タイマー停止、waiter reject、`#route="reject"` / `#queued==="close"`→`#closeP` 共有（2 回目の options は無視）/ 待ち行列空で closed→即 resolve / open・reconnecting なら `#state="closing"` にして `#runClose` を積む
+- `changeOptions()`: 検証（同期 throw）、旧 `blackoutOnClose` を控えて `#options` 即更新 → `#epoch++`、`#held` 破棄、再接続停止 → 開き直すなら `#route="hold"` さもなくば `"reject"` → `#runClose`→`#runOpen(epoch)` を積む（戻り値は reject しない。`#openP` には reject し得る内部 Promise を入れ、握りつぶすのは戻り値側だけ）
+
+**キューで実行すること**
+```ts
+async #runOpen(epoch) {
+	if (epoch !== this.#epoch) throw canceled();
+	this.#state = "opening";
+	let port;
+	try { port = await attemptOpen(this.#options); }      // 毎回新しい SerialPort
+	catch (cause) {
+		if (epoch === this.#epoch) { this.#state = "closed"; this.#route = "reject"; this.#failHeld(openFailed(cause)); }
+		throw openFailed(cause);
+	}
+	if (epoch !== this.#epoch) { await closeQuietly(port); throw canceled(); }
+	this.#conn = new Connection(port, this.#options, (conn, err) => this.#onConnLost(conn, err));
+	this.#state = "open"; this.#route = "conn";
+	const held = this.#held; this.#held = null;
+	if (held) this.#conn.submit(held.frame, held.callbacks);
+	this.#emitSafe("open", { reconnected: false });
+}
+async #runClose({ blackout, timeoutMs }): Promise<Error | null> {
+	const conn = this.#conn; this.#conn = null;
+	let err = null;
+	if (conn) { this.#state = "closing"; err = await conn.shutdown({ blackout, timeoutMs }); }
+	this.#state = "closed"; this.#rc = null;
+	if (conn) this.#emitSafe("close", { disconnected: false, willReconnect: false, error: conn.lostError });
+	return err;
+}
+#onConnLost(conn, error) {                               // Connection から同期で呼ばれる
+	if (conn !== this.#conn || this.#state !== "open") return; // closing 中は #runClose が処理
+	this.#conn = null;
+	const restore = conn.latestFrame;
+	void this.#enqueue(() => conn.dispose());              // OS close 完了を待つ（最初の試行より前）
+	if (reconnectEnabled) {
+		this.#state = "reconnecting"; this.#route = "retain";
+		this.#held = restore ? { frame: restore, callbacks: [] } : null;
+		this.#rc = { attempt: 0, timer: null, waiters: [] };
+		this.#emitSafe("close", { disconnected: true, willReconnect: true, error });
+		this.#scheduleReconnect(error);
+	} else {
+		this.#state = "closed"; this.#route = "reject"; this.#held = null;
+		this.#emitSafe("close", { disconnected: true, willReconnect: false, error });
+	}
+}
+```
+- `attemptOpen`: `new SerialPort({ path, baudRate, autoOpen: false })` 直後に**外さない** `error` リスナーを付けてから `port.open(cb)`。コンストラクタの throw も open 失敗扱い
+- `#emitSafe`: リスナー例外を `queueMicrotask(() => { throw e; })` で外へ逃がし内部チェーンを壊さない
+- コンストラクタの自動 open: `this.open().catch(err => { if (err.code !== "ERR_CANCELED") queueMicrotask(() => this.emit("error", err)); })`
+
+## A3. send パイプライン
+
+### 入口（`UsbProDMX.send`）
+1. `const { universe = 0, data, callback } = props ?? {}`（関数でない callback は無視）
+2. `universe !== 0` → error `ERR_INVALID_UNIVERSE`
+3. `util.types.isUint8Array(data)` でない → error `ERR_INVALID_DATA`（Buffer は可、`number[]` 不可）
+4. 長さが 1〜512 外 → error `ERR_INVALID_DATA`
+5. `#route` で分岐:
+
+| route | 動作 |
+|---|---|
+| reject | error `ERR_NOT_OPEN`、message `"Port is not open."` |
+| conn | `#conn.latestFrame` と一致→`noChange`。違えば正規化して `#conn.submit(frame, [callback])` |
+| hold | `#held.frame` と一致→`noChange`。違えば `#held` を置換し callback は引き継いで追加 |
+| retain | `#held = { frame, callbacks: [] }` に置換、callback は error `ERR_NOT_OPEN`（一致判定なし） |
+
+- 結果通知はすべて `queueMicrotask` 経由。success / noChange の message・error は undefined
+- `success` =「OS のシリアルドライバに渡った」
+
+### 正規化・差分（`src/packet.ts`）
+- `normalizeFrame(data)`: 長さ `max(24, data.length)` の新 Uint8Array にコピー、残り 0 埋め（呼び出し側バッファは保持しない）
+- `frameEquals(frame, data)`: `frame.length === max(24, data.length)` かつ先頭一致かつ埋め部分が 0（noChange 時はアロケーションなし）
+- `buildPacket(frame)`: `Buffer.allocUnsafe(frame.length + 6)` に `7E 06 LEN_LSB LEN_MSB 00 …frame… E7`（LEN = frame.length + 1）
+- `isAllZero(frame)`
+- 差分の基準は「最後に受理したフレーム」（保留 → 書き込み中 → 書き込み済みの順）
+
+### Connection（`src/connection.ts`）— open 済み SerialPort を 1 つ所有
+```ts
+type Job = { frame: Uint8Array; callbacks: SendCallback[] };
+#inFlight: Job | null; #pending: Job | null; #lastSent: Uint8Array | null;
+#lastWriteStart = 0; #throttleTimer; #keepAliveTimer; #stopping = false; #lost = false; lostError?: Error;
+
+get latestFrame() { return this.#pending?.frame ?? this.#inFlight?.frame ?? this.#lastSent; } // 喪失後は #restore
+
+submit(frame, callbacks) {
+	if (this.#pending) { this.#pending.frame = frame; this.#pending.callbacks.push(...callbacks); } // 合流
+	else this.#pending = { frame, callbacks: [...callbacks] };
+	this.#pump();
+}
+#pump() {
+	if (this.#inFlight || !this.#pending || this.#lost) return;
+	const wait = this.#stopping ? 0 : clamp(this.#lastWriteStart + minIntervalMs - Date.now(), 0, minIntervalMs);
+	if (wait > 0) { this.#throttleTimer ??= setTimeout(() => { this.#throttleTimer = null; this.#pump(); }, wait); return; }
+	const job = this.#pending; this.#pending = null; this.#inFlight = job;
+	this.#lastWriteStart = Date.now(); clearTimeout(this.#keepAliveTimer);
+	this.#port.write(buildPacket(job.frame), (err) => this.#onWriteDone(job, err));
+}
+#onWriteDone(job, err) {
+	if (this.#lost) return;
+	this.#inFlight = null;
+	if (err) return this.#fail(err, job);
+	this.#lastSent = job.frame;
+	this.#armKeepAlive();
+	complete(job.callbacks, SendStatus.success);  // queueMicrotask 経由
+	this.#notifyIdle(); this.#pump();
+}
+#fail(cause, job?) {                            // write 失敗 / port の "close"・"error"
+	if (this.#lost) return; this.#lost = true; clearTimers();
+	const error = this.lostError = new UsbProDMXError("ERR_DISCONNECTED", "...", { cause });
+	const cbs = [...(job ?? this.#inFlight)?.callbacks ?? [], ...this.#pending?.callbacks ?? []];
+	this.#restore = this.#pending?.frame ?? (job ?? this.#inFlight)?.frame ?? this.#lastSent;
+	this.#inFlight = this.#pending = this.#lastSent = null;
+	complete(cbs, SendStatus.error, error);
+	this.#notifyIdle();
+	if (!this.#stopping) this.#onLost(this, error);
+}
+```
+- 合流: 追い越されたフレームの callback は保留ジョブへ引き継ぎ、その write 結果で先着順に確定（README に「success はそのフレームか、それを置き換えた新しいフレームが書かれたこと」と明記）
+- minIntervalMs: write 開始間隔の下限。最初は即時、間隔内に来たものは最新だけを末尾で必ず書く。時刻は `Date.now()`（fake timers 対応）
+- write 失敗 = 接続喪失（その後のストリームは使えない）。`#lastSent` 破棄
+- port の `error` / `close` リスナーは**外さない**（停止中・喪失後は無視）
+- `dispose()`: `port.isOpen` なら close。そうでなければ `port.closing` が false になるまで 10ms 間隔で待つ（最大 1 秒）。write 失敗直後の最初の `close` イベントは OS close 完了前に出るので合図にしない
+
+### close 時の保留 write（`Connection.shutdown`）
+```ts
+async shutdown({ blackout, timeoutMs }): Promise<Error | null> {
+	this.#stopping = true; clearTimers();
+	if (!this.#lost) {
+		const timedOut = await raceWithTimeout(this.#flush(blackout), timeoutMs);
+		if (timedOut) failOutstanding("ERR_CANCELED");
+	}
+	return this.#closePort(); // open 中なら port.close（失敗は ERR_CLOSE_FAILED）、喪失済みなら dispose()
+}
+async #flush(blackout) {
+	this.#pump(); await this.#idle();              // 書き込み中・保留を書き切る（間引き無視）
+	if (blackout && !this.#lost && !isAllZero(this.#lastSent)) {
+		this.#pending = { frame: new Uint8Array(this.#lastSent?.length ?? 512), callbacks: [] };
+		this.#pump(); await this.#idle();
+	}
+	if (!this.#lost && this.#port.isOpen) await new Promise((r) => this.#port.drain(() => r()));
+}
+```
+- フラッシュ・blackout・drain 全体に `timeoutMs`（既定 1000）。超えたら強制クローズ
+- `drain` は `port.isOpen` のときだけ（未 open では callback が返らない）
+
+## A4. keep-alive
+- `keepAliveMs` 既定 1000、0 で無効。実効値 `max(keepAliveMs, minIntervalMs)`
+- write 成功完了ごとにタイマー張り直し。発火時に open・書き込み中/保留なし・`#lastSent` ありなら同じフレームを内部ジョブ（callback なし）で書く
+- ユーザーの同一データ send は従来どおり `noChange`。内部再送は send 結果にも差分基準にも影響しない
+- 最初のフレーム送信前は何も書かない（勝手にゼロを出さない）
+- keep-alive の write 失敗 → 通常の喪失経路（`close {disconnected:true}`）。静止中の抜線検出は約 `keepAliveMs`
+- keep-alive タイマーのみ `unref()`
+- `resume()` による読み出しはしない（未検証経路を増やさない）
+
+## A5. 自動再接続
+- 既定無効。`reconnect: true` で既定値、オブジェクトで個別指定
+- 対象は「一度 open になった接続の予期しない喪失」のみ。初回 open 失敗は再試行しない（パス間違いを即表面化）
+```ts
+#scheduleReconnect(lastError) {
+	const rc = this.#rc; rc.attempt += 1;
+	if (rc.attempt > maxAttempts) {
+		this.#state = "closed"; this.#route = "reject"; this.#held = null; this.#rc = null;
+		rejectAll(rc.waiters, reconnectFailed(lastError));
+		return this.#emitSafe("error", reconnectFailed(lastError));
+	}
+	const delayMs = Math.min(maxDelayMs, initialDelayMs * factor ** (rc.attempt - 1));
+	const epoch = this.#epoch;
+	rc.timer = setTimeout(() => void this.#enqueue(() => this.#reconnectAttempt(epoch)), delayMs);
+	this.#emitSafe("reconnecting", { attempt: rc.attempt, delayMs, error: lastError });
+}
+async #reconnectAttempt(epoch) {
+	const stale = () => epoch !== this.#epoch || this.#state !== "reconnecting";
+	if (stale()) return;
+	let port;
+	try { port = await attemptOpen(this.#options); }
+	catch (cause) { if (!stale()) this.#scheduleReconnect(openFailed(cause)); return; }
+	if (stale()) return closeQuietly(port);
+	const waiters = this.#rc.waiters; this.#rc = null;
+	this.#conn = new Connection(...); this.#state = "open"; this.#route = "conn";
+	const held = this.#held; this.#held = null;
+	if (held) this.#conn.submit(held.frame, []);
+	resolveAll(waiters);
+	this.#emitSafe("open", { reconnected: true });
+}
+```
+- 復元フレーム: 切断時点の最新。再接続中に send されたらその最新
+- README 注意: Linux の `/dev/ttyUSBn` は再割当され得るので `/dev/serial/by-id/…` 推奨。再接続有効インスタンスは使い終わったら必ず `close()`
+
+## A6. ブラックアウト
+- `close(callback?)` / `close(options, callback?)`。引数なし `close()` は artnet-dmx と同形（戻り値が reject しない Promise になるだけ）
+- 引数は緩く解釈: 第 1 引数が関数→callback / オブジェクト→`blackout` は boolean のときだけ、`timeoutMs` は 0 以上の有限数のときだけ採用（イベントオブジェクトを渡されても壊れない）
+- `blackout` 省略時は `blackoutOnClose`（既定 false）。`changeOptions` の内部 close は旧設定に従う
+- 手順: 保留を書き切る → 全 0 フレーム → drain → OS close（全体 `timeoutMs` 上限）
+- 全 0 フレームの ch 数は直前と同じ（未送信なら 512）。直前が全 0 ならスキップ
+- open 状態でないとき（opening / reconnecting / closed / 喪失済み）は行わない。プロセス終了フックは持たず README に例を載せる
+
+## A7. ファイル構成
+```
+usbpro-dmx/
+├─ .github/workflows/ci.yml, publish.yml / dependabot.yml
+├─ docs/design.ja.md（本付録）, docs/hardware-check.ja.md（§A10）
+├─ examples/  素の .mjs、import は "usbpro-dmx"（自己参照、要 build）
+│  ├─ list.mjs / basic.mjs / reconnect.mjs
+│  └─ hardware-check.mjs  対話式実機確認。--path, --set "1=255,6=255"。項目ごとの合否と計測時間を表で出し、失敗で exit 1
+├─ src/ index.ts（export のみ）/ usbpro-dmx.ts（ファサード・状態機械・キュー・send 振り分け・再接続）/ connection.ts / packet.ts / options.ts / errors.ts / enums.ts / constants.ts / types.ts
+├─ test/
+│  ├─ tsconfig.json / setup.ts（vi.mock("serialport")）
+│  ├─ helpers/controllable-binding.ts / helpers/harness.ts（生成・イベント記録・パケット分解）
+│  ├─ types/usage.ts（コンパイルのみ、@ts-expect-error 入り）
+│  ├─ smoke/cjs.cjs, smoke/esm.mjs
+│  └─ packet / options / lifecycle / send / keepalive / reconnect / close-blackout / list .test.ts
+├─ .editorconfig .gitignore .node-version(24) biome.json
+├─ CHANGELOG.md LICENSE(MIT, Copyright (c) 2026 K28) README.md README.ja.md
+└─ package.json package-lock.json tsconfig.json tsconfig.build.json vitest.config.mts
+```
+
+## A8. package.json / tsconfig / CI
+
+### package.json（バージョンは実装時に `npm view` で最新を確認して固定）
+```json
+{
+	"name": "usbpro-dmx",
+	"version": "0.1.0",
+	"description": "ENTTEC DMX USB Pro controller for Node.js with an artnet-dmx compatible API",
+	"keywords": ["dmx", "dmx512", "enttec", "dmx-usb-pro", "usb-pro", "lighting", "serialport", "ftdi"],
+	"license": "MIT",
+	"author": "K28",
+	"homepage": "https://github.com/k28mrn/usbpro-dmx#readme",
+	"repository": { "type": "git", "url": "git+https://github.com/k28mrn/usbpro-dmx.git" },
+	"bugs": { "url": "https://github.com/k28mrn/usbpro-dmx/issues" },
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+		"./package.json": "./package.json"
+	},
+	"files": ["dist", "src"],
+	"sideEffects": false,
+	"engines": { "node": ">=22" },
+	"publishConfig": { "access": "public" },
+	"scripts": {
+		"clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+		"build": "npm run clean && tsc -p tsconfig.build.json",
+		"typecheck": "tsc -p tsconfig.json && tsc -p test/tsconfig.json",
+		"lint": "biome check .",
+		"format": "biome check --write .",
+		"test": "vitest run",
+		"test:watch": "vitest",
+		"test:smoke": "node test/smoke/cjs.cjs && node test/smoke/esm.mjs",
+		"check:pack": "publint --strict && attw --pack .",
+		"check": "npm run lint && npm run typecheck && npm test && npm run build && npm run test:smoke && npm run check:pack",
+		"prepublishOnly": "npm run check"
+	},
+	"peerDependencies": { "serialport": "^12.0.0 || ^13.0.0" },
+	"devDependencies": {
+		"@arethetypeswrong/cli": "latest を確認",
+		"@biomejs/biome": "latest を確認（exact）",
+		"@serialport/binding-mock": "10.2.2",
+		"@types/node": "^22",
+		"publint": "latest を確認",
+		"serialport": "^13.0.0",
+		"typescript": "^7（ビルド不可なら ^6）",
+		"vitest": "latest を確認（engines >=22 なので最新メジャー可）"
+	}
+}
+```
+- `publishConfig.provenance` は入れない（初回の手動 publish が失敗するため。CI では Trusted Publishing が自動付与）
+- `prepare` は置かない。`src` 同梱は sourceMap / declarationMap の参照先
+- README.md 内の README.ja.md へのリンクは GitHub の絶対 URL にする（npmjs.com 上でも辿れるように）
+- Biome: `npx biome init` で生成し、タブ・80 桁・ダブルクォート・末尾カンマ all・recommended、`useImportType` / `useExportType` / `useNodejsImportProtocol` を error、`dist` 除外
+
+### tsconfig
+```jsonc
+// tsconfig.json（src 用、typecheck / エディタ）
+{ "compilerOptions": {
+	"target": "ES2022", "lib": ["ES2022"], "module": "Node16", "moduleResolution": "Node16", "types": ["node"],
+	"strict": true, "noUncheckedIndexedAccess": true, "noImplicitOverride": true, "noFallthroughCasesInSwitch": true,
+	"isolatedModules": true, "esModuleInterop": true, "forceConsistentCasingInFileNames": true, "skipLibCheck": true, "noEmit": true
+}, "include": ["src"] }
+// tsconfig.build.json
+{ "extends": "./tsconfig.json", "compilerOptions": { "noEmit": false, "rootDir": "src", "outDir": "dist",
+	"declaration": true, "declarationMap": true, "sourceMap": true }, "include": ["src"] }
+// test/tsconfig.json（vitest は ESM 専用なので bundler 解決）
+{ "extends": "../tsconfig.json", "compilerOptions": { "module": "Preserve", "moduleResolution": "Bundler" },
+  "include": ["./**/*.ts", "../src/**/*.ts", "../vitest.config.mts"] }
+```
+- package.json に `"type"` を書かない → `module: Node16` 出力は CJS
+- `verbatimModuleSyntax` は CJS 出力と両立しないので不使用。`isolatedModules` + Biome で `import type` / `export type` を強制
+- `vitest.config.mts`: `test.include: ["test/**/*.test.ts"]`, `setupFiles: ["test/setup.ts"]`, `restoreMocks: true`
+
+### CI（`ci.yml`）— main への push と pull_request
+- check ジョブ（ubuntu, Node 24）: `npm ci` → `npm run check`
+- test マトリクス:
+
+| OS | Node | serialport |
+|---|---|---|
+| ubuntu | 22 / 24 / 26 | 13 |
+| ubuntu | 22 / 24 | 12（`npm ci && npm i --no-save serialport@12` 後に `npm test`） |
+| macos / windows | 24 | 13 |
+
+- `actions/checkout` / `actions/setup-node` は実装時点の最新メジャー（入力名を確認）
+
+### publish（`publish.yml`）
+```yaml
+on: { push: { tags: ["v*.*.*"] } }
+permissions: { contents: read, id-token: write }
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@<latest>
+      - uses: actions/setup-node@<latest>
+        with: { node-version: 24, registry-url: "https://registry.npmjs.org", cache: npm }
+      - run: npm ci
+      - name: Tag must match package.json version
+        run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
+      - name: Skip if already published
+        id: exists
+        run: npm view "usbpro-dmx@${GITHUB_REF_NAME#v}" version && echo "skip=true" >> "$GITHUB_OUTPUT" || true
+      - if: steps.exists.outputs.skip != 'true'
+        run: npm publish   # prepublishOnly が check を実行。トークン不要（Trusted Publishing）
+```
+- Trusted Publishing の設定手順（npmjs.com 側の登録、npm ≥11.5.1）は設定時に公式ドキュメントで確認
+- `dependabot.yml`: npm と github-actions を週次。`@types/node` のメジャー更新は ignore
+
+## A9. テストケース
+
+### モック方法
+`test/setup.ts` で `vi.mock("serialport", …)` を 1 か所に置き、`SerialPort` を差し替える（本番コード変更不要）。
+```ts
+// test/helpers/controllable-binding.ts
+export const control = { openDelayMs: 0, closeDelayMs: 0, failOpen: null, failWrite: null, hangWrite: false, ports: [] };
+export const ControllableBinding = {
+	...MockBinding,
+	async open(options) {
+		if (control.openDelayMs) await delay(control.openDelayMs);
+		if (control.failOpen) throw control.failOpen;
+		const port = await MockBinding.open(options);
+		const close = port.close.bind(port), write = port.write.bind(port);
+		port.close = async () => { if (control.closeDelayMs) await delay(control.closeDelayMs); return close(); }; // 遅延中は lock 保持
+		port.write = async (b) => { if (control.hangWrite) return new Promise(() => {}); if (control.failWrite) throw control.failWrite; return write(b); };
+		control.ports.push(port);
+		return port;
+	},
+};
+// setup.ts の差し替えクラス
+class SerialPort extends actual.SerialPortMock {
+	static list = ControllableBinding.list;
+	constructor(o, cb) { super({ ...o, binding: ControllableBinding }, cb); }
+}
+```
+- 書き込みバイト列は `control.ports[i].recording`（`createPort(path, { record: true })`）
+- 抜線 = `failWrite` に ENXIO、不在 = `failOpen`、再挿入 = `failOpen = null`
+- モックは `process.nextTick` を使うので fake timers 下は `await vi.advanceTimersByTimeAsync()`
+- 各テスト後に `MockBinding.reset()`・`control` 初期化・`vi.getTimerCount() === 0` 確認
+
+### packet / options
+- P1 512ch → 518 byte、先頭 `7e 06 01 02 00`、末尾 `e7` / P2 24ch → 30 byte、長さ `19 00` / P3 1・15・23 → 24 に 0 埋め、24・100・512 はそのまま、戻り値はコピー / P4 `frameEquals` が埋め込み込みで一致判定、長さ違い・先頭末尾 1 byte 違いを検出 / P5 入力判定（Uint8Array・Buffer 可、number[]・Uint8ClampedArray・長さ 0・513 不可）
+- O1 既定値 / O2 undefined は上書きしない / O3 reconnect の true・オブジェクト・false / O4 不正値は同期 throw（表駆動）/ O5 changeOptions のマージ
+
+### lifecycle
+- L1 自動 open で state が同期で opening、`open {reconnected:false}` 1 回
+- L2 path なしは closed。`open()` は `ERR_NO_PATH`、send は `ERR_NOT_OPEN`
+- L3 `autoOpen:false` → `open()` で開く
+- L4 opening 中の `open()` は同じ Promise。open 中は即 resolve で `open` 再発火なし
+- L5 自動 open 失敗は `error`（`ERR_OPEN_FAILED`、cause 付き）、`open`/`close` は出ない
+- L6 `open()` 失敗は reject のみ、`error` は出ない
+- L7 `close()` 後に同じパスを別インスタンスで即 open できる（`closeDelayMs: 50`）
+- L8 `close(cb)` は OS close 後に `cb(null)`、Promise も resolve
+- L9 二重 close は両方 OS close 後に完了、`close` イベント 1 回
+- L10 opening 中 close（`openDelayMs`）でイベントなし、`open()` は `ERR_CANCELED`、リークなし（再 open 可）
+- L11 closed での close は即 resolve でイベントなし
+- L12 `close(); open()` 連続で成功、順序 `close` → `open`
+- L13 `open(); close(); open()` で `open` はちょうど 1 回
+- L14 同一パスへの changeOptions（`closeDelayMs: 50`）がエラーなく成功
+- L15 別パスへの changeOptions で `path` が同期更新、旧ポート閉→新ポート開
+- L16 changeOptions 3 連続で最後のパスだけ開く、reject しない
+- L17 `autoOpen:false` の changeOptions は閉じたまま、`open()` で開ける
+- L18 不正値の changeOptions は同期 throw で状態不変
+- L19 changeOptions の再 open 失敗は `error` イベント、Promise は resolve
+- L20 `const { open, close, changeOptions } = dmx` が動く
+- L21 open / close / changeOptions を乱数で 200 回、I1・最終状態の整合・未処理例外なし
+
+### send
+- S1 最初の送信が success、バイト列一致 / S2 同一データは noChange で書き込みなし / S3 1 byte 変更で success
+- S4 callback は常に非同期（検証エラー・未 open・noChange・success すべて）
+- S5 `universe: 1` は `ERR_INVALID_UNIVERSE`、0 と省略は可 / S6 長さ 0・513・number[] は `ERR_INVALID_DATA`
+- S7 15ch → 30 byte。同じ 15ch と同内容の 24ch は noChange。512ch に伸ばすと success
+- S8 new 直後の send が open 後に書かれ success / S9 open 前に A/B/C → C だけ書かれ callback 3 つは順に success / S10 保持中の同一フレームは noChange / S11 保持中に open 失敗 → `ERR_OPEN_FAILED` / S12 保持中に close → `ERR_CANCELED`
+- S13 同一 tick に 200 フレーム → 書き込み 2 回以下、最終状態は最後、callback 200 個は順に success
+- S14 A（書き込み中）→ B → A で最終状態 A
+- S15 `minIntervalMs: 25` で A 即時、t=5 の B と t=10 の C は t=25 に C だけ
+- S16 send 後に呼び出し側バッファを書き換えても出力に影響せず、次の send で差分検出
+- S17 closed での send は `"Port is not open."`、第 3 引数は `UsbProDMXError`
+- S18 callback なし send は throw も emit もしない
+- S19 close → open 後に同一データが success（キャッシュリセット）
+- S20 changeOptions 後の同一データが新ポートに書かれる / S21 `changeOptions(); send()` 同一 tick で新ポートだけに書かれる
+- S22 `send(A); close()` で A が書かれてから閉じる。close 後の send は `ERR_NOT_OPEN`
+
+### keep-alive（fake timers）
+- K1 送信後 3.5 秒で同じパケットを 3 回再送 / K2 その間のユーザー send（同一）は noChange / K3 500ms ごとに変化を送れば再送なし / K4 `keepAliveMs: 0` で再送なし / K5 未送信なら何も書かない / K6 再送失敗で `close {disconnected:true}`、`error` なし / K7 close 後タイマー残らない / K8 ユーザー callback を呼ばない
+
+### 切断・再接続（fake timers）
+- R1 再接続無効で write 失敗 → callback `ERR_DISCONNECTED`、`close` 1 回、`error` なし。`open()` で開き直して同一データが送れる
+- R2 再接続有効で試行間隔 500 / 1000 / 2000 / 4000 / 5000 / 5000
+- R3 復帰で `open {reconnected:true}`、最後のフレームが自動で書かれる
+- R4 再接続中の send は error、復帰後は最新フレームが書かれる / R5 未送信なら復帰後も書かない
+- R6 再接続中の close で停止、タイマー 0、`close` 追加発火なし、`open()` waiter は `ERR_CANCELED`
+- R7 試行の open 中に close → 開いたポートを閉じてリークなし
+- R8 再接続中の changeOptions で新パスが通常 open、保持フレーム破棄
+- R9 `maxAttempts: 3` で `error`（`ERR_RECONNECT_FAILED`）、closed
+- R10 再接続中の `open()` が復帰で resolve
+- R11 `closeDelayMs: 800` でも最初の試行は旧ポート close 完了後に走り成功
+- R12 port の `close` / `error` イベント経由の喪失も同経路、通知 1 回
+- R13 復帰後にバックオフがリセット
+
+### close・blackout・list・型・スモーク
+- B1 `close({blackout:true})` の最後の書き込みが直前と同 ch 数の全 0 / B2 `blackoutOnClose: true` で `close()` が blackout、`close({blackout:false})` で上書き可 / B3 未送信なら 512ch 全 0 / B4 直前が全 0 なら追加書き込みなし / B5 A（書き込み中）・B（保留）・`close({blackout:true})` で A・B・全 0 の順 / B6 `hangWrite` で timeoutMs 後に resolve、未完了 callback は `ERR_CANCELED`、ポートは閉じる / B7 opening / reconnecting / closed では blackout しない / B8 changeOptions が旧ポートに全 0（`blackoutOnClose: true`）/ B9 `close(cb)`・`close(opts, cb)`・`close(イベント風オブジェクト)` の解釈 / B10 close 前に drain を呼ぶ
+- LS1 `UsbProDMX.list()` がモックのポートを返す
+- T1 `test/types/usage.ts`（型付きリスナー、誤引数の `@ts-expect-error`、artnet-dmx 形の 2 引数 callback、Buffer を data に）
+- SM1 CJS require で export が揃う / SM2 ESM named import が通る / SM3 `dist/*.d.ts` に serialport の import がない
+
+## A10. 実機確認手順書の項目（`docs/hardware-check.ja.md`、`examples/hardware-check.mjs` で自動化、抜線系は画面指示に従う）
+1. 環境記録（OS、Node、serialport、ウィジェット型番、灯体、パス）
+2. `list.mjs` 出力記録（vendorId / productId / manufacturer / serialNumber）
+3. 基本出力: open → 送信で点灯、値変更に追従
+4. new 直後の send で点灯（open 前保持）
+5. 静止シーン 60 秒でちらつきなし（keep-alive）
+6. 15ch 送信（24ch 出力）で正常。512ch との切替で乱れない
+7. 連続送信: 1000 フレーム一気 + 200Hz で 10 秒。最終状態正しく遅延が残らない。`minIntervalMs: 25` でも
+8. close → 即 open を 20 回、"Cannot lock port" なし
+9. 同一パスへの changeOptions を 20 回、毎回同じフレームで再点灯
+10. new → 即 close → new を 20 回、ロックエラーなし
+11. 抜線（再接続無効）: 静止中に抜き `close {disconnected:true}` までの時間を記録。クラッシュせず `error` も出ない
+12. 抜線・再挿入（再接続有効）: `close` → `reconnecting` → 挿し直しで `open {reconnected:true}`、操作なしで灯りが戻る。復帰時間記録、5 回。アニメーション中にも
+13. DMX ケーブルだけ抜き差しし、エラーなしで復帰
+14. blackout: `close({blackout:true})` で消灯、通常 `close()` では点灯継続
+15. close せずスクリプト終了時のプロセス終了挙動を記録
+16. serialport 12 と 13 で項目 3・8・12
+17. 30 分連続運転（40Hz アニメーション + 数回抜き差し）でメモリが増え続けない
+
+## A11. README 目次（README.md 英語 / README.ja.md 同構成、冒頭で相互リンク）
+1. 概要・対応機種（DMX USB Pro。Open DMX USB は非対応）・バッジ
+2. Install（`npm install usbpro-dmx serialport`、Node 22+、serialport 12 / 13）
+3. Quick start（error リスナー付き、new して即 send）
+4. Finding the port（`UsbProDMX.list()`、OS ごとのパス例）
+5. Options（既定値表）
+6. API（send / open / close / changeOptions / getter / list）
+7. Events（open / close / reconnecting / error と通知経路表）
+8. Send behavior（noChange、合流と success の意味、minIntervalMs、1〜512ch と 24ch 埋め、universe は 0 のみ、callback は非同期）
+9. Keep-alive and disconnect detection
+10. Auto reconnect（有効化、バックオフ、注意点）
+11. Closing and blackout（ウィジェットは最後のフレームを出し続ける、終了時の例）
+12. Electron（Main プロセスで使う、ネイティブモジュール）
+13. Differences from artnet-dmx（下表）
+14. TypeScript（型 export、必要な @types/node）
+15. Protocol notes（Label 6、baudRate はダミー）
+16. Troubleshooting（"Cannot lock port"、Linux 権限と by-id、error リスナー）
+17. License / Changelog
+
+### artnet-dmx との差分表（README 13 に掲載）
+| 項目 | artnet-dmx | usbpro-dmx | 影響 |
+|---|---|---|---|
+| new 直後の send | 送れる | 送れる（open まで保持） | 同じ使い方 |
+| `send({universe,data,callback})` | — | 同じ | 互換 |
+| SendStatus | 3 値 | 同じ 3 値 | 互換 |
+| callback 引数 | `(status, message?)` | 第 3 引数 `error?` 追加 | 上位互換 |
+| callback タイミング | 検証エラー・noChange は同期 | 常に非同期 | 挙動差 |
+| universe | 任意 | 0 以外は error | 挙動差（単一ポート） |
+| データ長 | 512 固定 | 1〜512 | 上位互換 |
+| 閉じている時の send | 無言で return | callback に error | 挙動差 |
+| noChange の基準 | 前回の send | 最後に受理したフレーム、開き直しでリセット | 意図的な差（バグ修正） |
+| changeOptions / close | void、束縛済み | reject しない Promise、束縛済み | 上位互換 |
+| error イベント | ソケットのエラー | open 失敗・close 失敗・再接続断念。抜線は close | 意味の差 |
+| 型名 | OptionsProps / SendProps | 同名（フィールドは別） | 名前は互換 |
+
+## A12. 実装順序（コミット単位、日本語 + プレフィックス）
+1. `追加: プロジェクトの雛形`（Initial commit: package.json、tsconfig 3 種、biome.json、.gitignore、.editorconfig、.node-version、LICENSE、空の index.ts、lockfile、docs/design.ja.md）
+2. `追加: 公開型・enum・エラー・定数`（test/types/usage.ts 含む）
+3. `追加: パケット組み立てとフレーム正規化`（P1〜P5）
+4. `追加: オプションの検証とマージ`（O1〜O5）
+5. `追加: テスト基盤`（vitest 設定、setup、controllable-binding、harness）
+6. `追加: Connection`（合流・間引き・keep-alive・喪失処理・shutdown・dispose。S13〜S16、K 系、B 系の一部）
+7. `追加: UsbProDMX のライフサイクルと send の振り分け`（L 系、S 系）
+8. `追加: 自動再接続`（R 系）
+9. `追加: ブラックアウトと list`（B 系、LS1）
+10. `追加: スモークテストとパッケージ検査`（SM1〜SM3、publint、attw）
+11. `追加: examples と実機確認手順書`
+12. `追加: README（英語・日本語）と CHANGELOG`
+13. `追加: CI と publish ワークフロー、dependabot`
+14. ユーザー作業: 実機確認 → GitHub 公開 → 手動 `npm publish` → Trusted Publisher 登録 → `v0.1.0` タグ push
+
+## A13. 実装時の落とし穴
+- port の `error` リスナーは外さない（未処理 error でプロセスが落ちる）
+- write 失敗後の最初の `close` イベントは OS close 完了前に出る。`port.closing` で判定
+- write が残っている状態で `port.close()` を呼ばない（callback が返らない経路がある）。待つか、タイムアウト後に自前で確定
+- `port.drain()` は `isOpen` のときだけ
+
+## 参照
+- ENTTEC DMX USB Pro API v1.44: https://cdn.enttec.com/pdf/assets/70304/70304_DMX_USB_PRO_API.pdf
+- artnet-dmx: https://github.com/k28mrn/artnet-dmx
