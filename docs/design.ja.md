@@ -123,7 +123,7 @@ export declare class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 | メソッド | 完了 | 失敗 |
 |---|---|---|
 | コンストラクタの自動 open | `open` イベント | `error` イベント |
-| `open()` | resolve | reject（`error` は出さない） |
+| `open()` | resolve | reject（`error` は出さない。ただし自動 open・changeOptions の開き直しの途中に呼ぶと同じ Promise を共有するので、失敗は reject と `error` イベントの両方で通知される） |
 | `close()` | Promise（reject しない）+ callback | callback の err（`ERR_CLOSE_FAILED` / `ERR_CLOSE_TIMEOUT`）。callback なしなら `error` イベント（共有した close の失敗は 1 回だけ） |
 | `changeOptions()` | Promise（reject しない） | 再 open 失敗は `error` イベント |
 | `send()` | callback（1 回、常に非同期） | callback のみ（throw / emit しない） |
@@ -355,6 +355,7 @@ async #flush() {                                      // shutdown は options.bl
 - ユーザーの同一データ send は従来どおり `noChange`。内部再送は send 結果にも差分基準にも影響しない
 - 最初のフレーム送信前は何も書かない（勝手にゼロを出さない）
 - keep-alive の write 失敗 → 通常の喪失経路（`close {disconnected:true}`）。静止中の抜線検出は約 `keepAliveMs`
+- `keepAliveMs: 0` のときは、次に実際に書き込みが発生したときに気づく（同じデータの send は noChange で書かないので気づけない）
 - keep-alive タイマーは `unref()`（書き込みの監視タイマーと再接続の安定判定タイマーも同様）
 - `resume()` による読み出しはしない（未検証経路を増やさない）
 
@@ -625,6 +626,7 @@ class SerialPort extends actual.SerialPortMock {
 - E1 `open` / `close` / `reconnecting` のリスナーが throw しても、例外は非同期に外へ出て（uncaughtException）、内部状態は壊れない（再接続・close・再 open・送信が続けて動く）
 - L22 open 失敗（存在しないパス）の保持フレーム callback 内で `open()` → 同期で opening になり新しい試行が走る。デバイスが戻っていれば成功する
 - L23 open 直後の喪失で出た `close` のリスナー内で `open()` → 同期で opening になり開き直す
+- L25 自動 open・changeOptions の開き直しを共有した `open()` は、失敗を reject と `error` イベントの両方で受け取る（README の「open() は error を出さない」の例外）
 - L24 OS の open が返らない（`hangOpen`）と 5000ms で `ERR_OPEN_FAILED`（cause は TimeoutError）、タイマーが残らない。上限後に開いたポート（`openDelayMs: 7000`）は閉じてリークしない。開いている途中の `close()` は上限時間で完了し、`open()` は `ERR_CANCELED`
 
 ### send
@@ -715,7 +717,7 @@ class SerialPort extends actual.SerialPortMock {
 13. Differences from artnet-dmx（下表）
 14. TypeScript（型 export、必要な @types/node）
 15. Protocol notes（Label 6、baudRate はダミー）
-16. Troubleshooting（"Cannot lock port"、Linux 権限と by-id、error リスナー）
+16. Troubleshooting（"Cannot lock port"、Linux 権限と by-id、error リスナー。見出しと出力例は実際の出力 `UsbProDMXError: Failed to open port ...` / `Emitted 'error' event on UsbProDMX instance at:` に合わせる。`#emitSafe` が queueMicrotask で投げ直すため、Node の `Unhandled 'error' event` の行は出ない）
 17. License / Changelog
 
 ### artnet-dmx との差分表（README 13 に掲載）

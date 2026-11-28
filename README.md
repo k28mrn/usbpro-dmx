@@ -170,7 +170,7 @@ Sends a frame. `data[0]` is channel 1. The callback is called exactly once, alwa
 
 ### `dmx.open(): Promise<void>`
 
-Opens the port. Resolves when the port is open. On failure it rejects with a `UsbProDMXError` and does not emit `error`:
+Opens the port. Resolves when the port is open. On failure it rejects with a `UsbProDMXError` and does not emit `error` (with one exception, below):
 
 - `ERR_NO_PATH`: `path` is empty.
 - `ERR_OPEN_FAILED`: the serial port could not be opened, or the operating system did not finish opening it within 5 seconds (the `cause` is then an `Error` whose `name` is `"TimeoutError"`). A port that opens after that limit is closed again right away.
@@ -180,7 +180,7 @@ Opens the port. Resolves when the port is open. On failure it rejects with a `Us
 Depending on the state:
 
 - Already open: resolves immediately.
-- Opening: returns the same promise.
+- Opening: returns the same promise. If that open was started by the constructor (`autoOpen`) or by `changeOptions()`, its failure is reported both ways: your promise rejects **and** the `error` event is emitted, because the automatic open always reports with `error`.
 - Closing: opens after the close has finished.
 - Reconnecting: resolves when the next attempt succeeds.
 - A failed open is not retried, even with `reconnect` enabled.
@@ -304,7 +304,7 @@ How each outcome is reported:
 | Operation | Success | Failure |
 |---|---|---|
 | Automatic open (constructor) | `open` event | `error` event |
-| `open()` | resolves | rejects (no `error` event) |
+| `open()` | resolves | rejects (no `error` event, except when it shares an automatic open or a reopen of `changeOptions()`) |
 | `close()` | resolves, `callback(null)` | `callback(error)`, or an `error` event without a callback. The promise still resolves |
 | `changeOptions()` | resolves (`close` and `open` events) | `error` event when closing or reopening fails. The promise still resolves |
 | `send()` | callback with `success` or `noChange` | callback with `error` only (never throws or emits) |
@@ -344,7 +344,7 @@ The DMX USB Pro keeps outputting the last frame by itself, so a static scene pro
 - The interval is `max(keepAliveMs, minIntervalMs)`. A 512-channel frame every second is 518 bytes per second.
 - The timer is unref'd, so it does not keep the process alive.
 - Every write, including keep-alive writes, is also watched by `writeTimeoutMs` (default 2000 ms). Some drivers neither complete nor fail a write after unplugging. Such a write is treated as a loss after `writeTimeoutMs`: `close` is emitted with `disconnected: true`, and its `error` (`ERR_DISCONNECTED`) has a `cause` whose `name` is `"TimeoutError"` (message `Write did not complete within 2000 ms`), unlike a failed write, whose `cause` is the error from serialport. If the hung write completes later, it is ignored. While closing, the watchdog is off and the `timeoutMs` of `close()` applies instead. `writeTimeoutMs: 0` disables it.
-- `keepAliveMs: 0` disables it. Unplugging is then noticed only by the next `send()`.
+- `keepAliveMs: 0` disables it. Unplugging is then noticed only when a write actually happens next. Sending the same data again does not help, because it is `noChange` and writes nothing.
 
 ## Auto reconnect
 
@@ -536,9 +536,17 @@ sudo usermod -aG dialout "$USER"
 
 Use the `/dev/serial/by-id/...` path, which stays the same after replugging and rebooting.
 
-**The process crashes with `Unhandled 'error' event`**
+**The process crashes with `UsbProDMXError: Failed to open port ...` and `Emitted 'error' event on UsbProDMX instance at:`**
 
-Add an `error` listener. `error` is emitted when the automatic open fails (wrong path, port busy), when `changeOptions()` cannot close or reopen the port, when `close()` fails without a callback, and when reconnecting gives up.
+```text
+UsbProDMXError: Failed to open port "/dev/tty.usbserial-EN123456": No such file or directory, cannot open /dev/tty.usbserial-EN123456
+    at ...
+Emitted 'error' event on UsbProDMX instance at:
+    at ... {
+  code: 'ERR_OPEN_FAILED',
+```
+
+An `error` event was emitted while no `error` listener was attached, so Node.js threw it. Add an `error` listener. `error` is emitted when the automatic open fails (wrong path, port busy), when `changeOptions()` cannot close or reopen the port, when `close()` fails without a callback (`ERR_CLOSE_FAILED`, `ERR_CLOSE_TIMEOUT`), and when reconnecting gives up (`ERR_RECONNECT_FAILED`). The first line of the output shows which one it was.
 
 **The process exits with an unhandled rejection (`ERR_CANCELED`)**
 

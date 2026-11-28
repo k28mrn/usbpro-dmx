@@ -169,7 +169,7 @@ type SendCallback = (status: SendStatus, message?: string, error?: Error) => voi
 
 ### `dmx.open(): Promise<void>`
 
-ポートを開きます。開いたら resolve します。失敗すると `UsbProDMXError` で reject し、`error` イベントは出しません。
+ポートを開きます。開いたら resolve します。失敗すると `UsbProDMXError` で reject し、`error` イベントは出しません（例外は下記の 1 つだけです）。
 
 - `ERR_NO_PATH`: `path` が空。
 - `ERR_OPEN_FAILED`: シリアルポートを開けなかった。または OS が 5 秒以内に開き終えなかった（このときの `cause` は `name` が `"TimeoutError"` の `Error`）。その後に開けたポートはすぐに閉じます。
@@ -179,7 +179,7 @@ type SendCallback = (status: SendStatus, message?: string, error?: Error) => voi
 状態ごとの動き:
 
 - 開いているとき: すぐに resolve します。
-- 開いている途中: 同じ Promise を返します。
+- 開いている途中: 同じ Promise を返します。その open をコンストラクタ（`autoOpen`）か `changeOptions()` が始めていた場合、失敗は両方の経路で通知します。受け取った Promise が reject **し、さらに** `error` イベントも出ます。自動の open は必ず `error` で通知するためです。
 - 閉じている途中: close が終わってから開きます。
 - 再接続中: 次の試行が成功したら resolve します。
 - open の失敗は、`reconnect` が有効でも再試行しません。
@@ -303,7 +303,7 @@ dmx.on("error", (error) => {});
 | 操作 | 成功 | 失敗 |
 |---|---|---|
 | 自動 open（コンストラクタ） | `open` イベント | `error` イベント |
-| `open()` | resolve | reject（`error` イベントは出ない） |
+| `open()` | resolve | reject（`error` イベントは出ない。ただし自動 open や `changeOptions()` の開き直しを共有した場合は出る） |
 | `close()` | resolve、`callback(null)` | `callback(error)`。callback がなければ `error` イベント。Promise は resolve する |
 | `changeOptions()` | resolve（`close` と `open` イベント） | 閉じる・開き直すことの失敗は `error` イベント。Promise は resolve する |
 | `send()` | callback に `success` か `noChange` | callback に `error` だけ（例外もイベントもない） |
@@ -343,7 +343,7 @@ DMX USB Pro は最後のフレームを自分で出し続けるので、静止�
 - 間隔は `max(keepAliveMs, minIntervalMs)` です。512ch のフレームを毎秒書いても 518 バイト/秒です。
 - タイマーは `unref()` しているので、プロセスの終了を妨げません。
 - keep-alive を含むすべての書き込みは、`writeTimeoutMs`（既定 2000ms）でも監視します。ドライバによっては、抜線後の書き込みが完了も失敗もしないことがあります。そうした書き込みは `writeTimeoutMs` 後にポートの喪失とみなし、`disconnected: true` の `close` イベントを出します。その `error`（`ERR_DISCONNECTED`）の `cause` は `name` が `"TimeoutError"` の Error（message は `Write did not complete within 2000 ms`）で、serialport のエラーが `cause` になる書き込み失敗と区別できます。止まっていた書き込みがあとで完了しても無視します。close の途中は監視せず、`close()` の `timeoutMs` に任せます。`writeTimeoutMs: 0` で無効になります。
-- `keepAliveMs: 0` で無効になります。その場合、抜線に気づくのは次の `send()` のときです。
+- `keepAliveMs: 0` で無効になります。その場合、抜線に気づくのは次に実際に書き込みが発生したときです。同じデータを送り直しても `noChange` で何も書かないので、気づけません。
 
 ## 自動再接続
 
@@ -535,9 +535,17 @@ sudo usermod -aG dialout "$USER"
 
 挿し直しや再起動でも変わらない `/dev/serial/by-id/...` のパスを使ってください。
 
-**`Unhandled 'error' event` でプロセスが落ちる**
+**`UsbProDMXError: Failed to open port ...` と `Emitted 'error' event on UsbProDMX instance at:` を出してプロセスが落ちる**
 
-`error` リスナーを付けてください。`error` は、自動 open の失敗（パスの間違い、ポートの使用中）、`changeOptions()` で閉じる・開き直すことの失敗、callback なしの `close()` の失敗、再接続の断念で出ます。
+```text
+UsbProDMXError: Failed to open port "/dev/tty.usbserial-EN123456": No such file or directory, cannot open /dev/tty.usbserial-EN123456
+    at ...
+Emitted 'error' event on UsbProDMX instance at:
+    at ... {
+  code: 'ERR_OPEN_FAILED',
+```
+
+`error` リスナーがない状態で `error` イベントが出たため、Node.js が例外として投げています。`error` リスナーを付けてください。`error` は、自動 open の失敗（パスの間違い、ポートの使用中）、`changeOptions()` で閉じる・開き直すことの失敗、callback なしの `close()` の失敗（`ERR_CLOSE_FAILED`、`ERR_CLOSE_TIMEOUT`）、再接続の断念（`ERR_RECONNECT_FAILED`）で出ます。どれだったかは出力の 1 行目で分かります。
 
 **処理されない reject（`ERR_CANCELED`）でプロセスが終了する**
 

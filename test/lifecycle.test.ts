@@ -385,6 +385,21 @@ describe("open", () => {
 		expect(dmx.state).toBe(PortState.closed);
 		expect(log.entries).toEqual([]);
 	});
+
+	it("L25: open() sharing an automatic open reports a failure both ways", async () => {
+		control.failOpen = enoent();
+		const { dmx, log } = createDmx();
+		const shared = await rejection(dmx.open());
+		await tick(0);
+		expect(shared).toMatchObject({ code: ErrorCode.openFailed });
+		expect(log.errors).toEqual([shared]);
+
+		const changing = dmx.changeOptions({ path: PATH_B });
+		const reopen = rejection(dmx.open());
+		await settle(changing);
+		expect(await reopen).toBe(log.errors[1]);
+		expect(log.errors).toHaveLength(2);
+	});
 });
 
 describe("open time limit", () => {
