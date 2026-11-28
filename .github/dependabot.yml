@@ -1,0 +1,26 @@
+version: 2
+
+updates:
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+    # Keep plain ranges such as "^5.2.0" instead of widening them.
+    versioning-strategy: increase
+    commit-message:
+      prefix: "変更:"
+    ignore:
+      # @types/node follows the oldest supported Node.js (engines: >=22).
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+    groups:
+      # One pull request for minor and patch updates; majors stay separate.
+      minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "変更:"
