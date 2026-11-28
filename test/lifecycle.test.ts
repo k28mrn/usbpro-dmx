@@ -304,7 +304,10 @@ describe("open", () => {
 		const error = log.errors[0] as UsbProDMXError;
 		expect(error.code).toBe(ErrorCode.openFailed);
 		expect(error.cause).toBe(control.failOpen);
-		expect(error.message).toContain(PATH);
+		// serialport's "Error: " prefix is not repeated in the message.
+		expect(error.message).toBe(
+			`Failed to open port "${PATH}": No such file or directory, cannot open`,
+		);
 	});
 
 	it("L22: open() from the callback of a failed open starts a new attempt", async () => {

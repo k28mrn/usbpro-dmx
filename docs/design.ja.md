@@ -54,6 +54,7 @@ export class UsbProDMXError extends Error {
 	constructor(code: ErrorCode, message: string, options?: { cause?: unknown });
 }
 ```
+- message に cause の内容を含めるときは `cause.message`（Error でなければ `String(cause)`）を使い、先頭の `Error: ` は取り除く。serialport のメッセージは `Error: No such file ...` で始まるものがあり、`Failed to open port "...": Error: No such file ...` と二重になるため
 
 ### types
 ```ts
@@ -247,7 +248,9 @@ async #runClose(blackout, timeoutMs, finish): Promise<Error | null> {
 ## A3. send パイプライン
 
 ### 入口（`UsbProDMX.send`）
-1. `const { universe = 0, data, callback } = props ?? {}`（関数でない callback は無視）
+1. `const input = props ?? {}`、先に `input.callback` を読み（関数でない callback は無視）、続けて `universe` / `data` を読む
+   - 入力の読み取り（getter・`length`・正規化のコピー）はすべて try/catch で囲み、例外は `ERR_INVALID_DATA` として callback に非同期で返す（`send()` は throw しない契約）。例: 例外を投げる getter、`length` を偽る Uint8Array（コピーで RangeError）
+   - callback を最初に読むのは、ほかのフィールドが throw しても callback を呼べるようにするため。正規化（コピー）は一致判定の後なので、noChange のときはアロケーションしない
 2. `universe !== 0` → error `ERR_INVALID_UNIVERSE`
 3. `util.types.isUint8Array(data)` でない → error `ERR_INVALID_DATA`（Buffer は可、`number[]` 不可）
 4. 長さが 1〜512 外 → error `ERR_INVALID_DATA`
@@ -464,6 +467,7 @@ usbpro-dmx/
 	"homepage": "https://github.com/k28mrn/usbpro-dmx#readme",
 	"repository": { "type": "git", "url": "git+https://github.com/k28mrn/usbpro-dmx.git" },
 	"bugs": { "url": "https://github.com/k28mrn/usbpro-dmx/issues" },
+	"type": "commonjs",
 	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
 	"exports": {
@@ -520,7 +524,7 @@ usbpro-dmx/
 { "extends": "../tsconfig.json", "compilerOptions": { "module": "Preserve", "moduleResolution": "Bundler" },
   "include": ["./**/*.ts", "../src/**/*.ts", "../vitest.config.mts"] }
 ```
-- package.json に `"type"` を書かない → `module: Node16` 出力は CJS
+- package.json に `"type": "commonjs"` を明示する（publint の推奨。省略時も CJS 扱いだが、明示して解釈の揺れをなくす）→ `module: Node16` の出力は CJS
 - `verbatimModuleSyntax` は CJS 出力と両立しないので不使用。`isolatedModules` + Biome で `import type` / `export type` を強制
 - `vitest.config.mts`: `test.include: ["test/**/*.test.ts"]`, `setupFiles: ["test/setup.ts"]`, `restoreMocks: true`
 
@@ -600,7 +604,7 @@ class SerialPort extends actual.SerialPortMock {
 - L2 path なしは closed。`open()` は `ERR_NO_PATH`、send は `ERR_NOT_OPEN`
 - L3 `autoOpen:false` → `open()` で開く
 - L4 opening 中の `open()` は同じ Promise。open 中は即 resolve で `open` 再発火なし
-- L5 自動 open 失敗は `error`（`ERR_OPEN_FAILED`、cause 付き）、`open`/`close` は出ない
+- L5 自動 open 失敗は `error`（`ERR_OPEN_FAILED`、cause 付き、message に `Error: ` が二重に入らない）、`open`/`close` は出ない
 - L6 `open()` 失敗は reject のみ、`error` は出ない
 - L7 `close()` 後に同じパスを別インスタンスで即 open できる（`closeDelayMs: 50`）
 - L8 `close(cb)` は OS close 後に `cb(null)`、Promise も resolve
@@ -638,6 +642,7 @@ class SerialPort extends actual.SerialPortMock {
 - S19 close → open 後に同一データが success（キャッシュリセット）
 - S20 changeOptions 後の同一データが新ポートに書かれる / S21 `changeOptions(); send()` 同一 tick で新ポートだけに書かれる
 - S22 `send(A); close()` で A が書かれてから閉じる。close 後の send は `ERR_NOT_OPEN`
+- S23 例外を投げる getter（data / universe / callback）や `length` を偽る Uint8Array でも `send()` は throw せず、callback は非同期に `ERR_INVALID_DATA`。open 中・保持中・再接続中のどれでも、インスタンスはそのまま使える（再接続中は復元フレームも変わらない）
 
 ### keep-alive（fake timers）
 - K1 送信後 3.5 秒で同じパケットを 3 回再送 / K2 その間のユーザー send（同一）は noChange / K3 500ms ごとに変化を送れば再送なし / K4 `keepAliveMs: 0` で再送なし / K5 未送信なら何も書かない / K6 再送失敗で `close {disconnected:true}`、`error` なし / K7 close 後タイマー残らない / K8 ユーザー callback を呼ばない

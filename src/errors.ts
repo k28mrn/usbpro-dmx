@@ -19,11 +19,14 @@ export class UsbProDMXError extends Error {
 }
 
 /**
- * Returns the message of an unknown thrown value.
+ * Returns the message of an unknown thrown value, for use after a colon.
+ * serialport prefixes some messages with `"Error: "`; the prefix is removed
+ * so that it does not appear twice in `"<name>: ...: Error: ..."`.
  * @param cause - Value caught from a failed operation.
  */
 function describe(cause: unknown): string {
-	return cause instanceof Error ? cause.message : String(cause);
+	const message = cause instanceof Error ? cause.message : String(cause);
+	return message.replace(/^Error: /, "");
 }
 
 /**

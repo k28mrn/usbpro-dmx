@@ -262,27 +262,43 @@ export type WrittenHandler = (connection: Connection) => void;
  * frame that replaced it.
  */
 export class Connection {
+	/** Open port owned by this connection. */
 	readonly #port: PortHandle;
+	/** Minimum interval between write starts, in milliseconds. */
 	readonly #minIntervalMs: number;
+	/** Effective keep-alive interval in milliseconds, `0` when disabled. */
 	readonly #keepAliveMs: number;
+	/** Time limit of one write in milliseconds, `0` when disabled. */
 	readonly #writeTimeoutMs: number;
+	/** Reports an unexpected loss to the owner. */
 	readonly #onLost: LostHandler;
+	/** Reports the first successful write to the owner, if requested. */
 	readonly #onFirstWrite: WrittenHandler | undefined;
+	/** Job whose write has started and not completed yet. */
 	#inFlight: Job | null = null;
+	/** Job waiting for the write in flight or for the throttle. */
 	#pending: Job | null = null;
+	/** Frame of the last successful write. */
 	#lastSent: Uint8Array | null = null;
+	/** Newest accepted frame at the time of the loss, for reconnection. */
 	#restore: Uint8Array | null = null;
+	/** `Date.now()` when the last write started, for the throttle. */
 	#lastWriteStart: number | null = null;
+	/** Timer that starts the pending write when the throttle allows. */
 	#throttleTimer: NodeJS.Timeout | null = null;
+	/** Timer of the next keep-alive write. */
 	#keepAliveTimer: NodeJS.Timeout | null = null;
 	/** Watchdog of the write in flight; see #armWriteTimer(). */
 	#writeTimer: NodeJS.Timeout | null = null;
+	/** Resolvers of `#idle()` waiting for nothing to be in flight or pending. */
 	#idleWaiters: (() => void)[] = [];
 	/** Set by shutdown() and dispose(); disables throttling and keep-alive. */
 	#stopping = false;
 	/** Set once this connection closes the port; port events are ignored. */
 	#released = false;
+	/** Set once the port is lost; further writes are not attempted. */
 	#lost = false;
+	/** `ERR_DISCONNECTED` error describing the loss, once lost. */
 	#lostError: UsbProDMXError | undefined;
 	/** Set after the first successful write. */
 	#written = false;

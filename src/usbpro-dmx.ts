@@ -189,13 +189,17 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 		return SerialPort.list();
 	}
 
+	/** Current options with every default applied. */
 	#options: ResolvedOptions;
+	/** Current lifecycle state. */
 	#state: PortState = PortState.closed;
+	/** Where `send()` delivers frames. */
 	#route: Route = "reject";
 	/** Open connection; non-null only in the open state. */
 	#conn: Connection | null = null;
 	/** Connection being shut down by #runClose(). */
 	#closingConn: Connection | null = null;
+	/** Newest frame accepted while the port is not open. */
 	#held: Held | null = null;
 	/** Incremented by close() and changeOptions() to cancel older operations. */
 	#epoch = 0;
@@ -203,9 +207,13 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	#chain: Promise<void> = Promise.resolve();
 	/** Number of operations queued or running. */
 	#pendingOps = 0;
+	/** Kind of the newest open or close that later calls may share. */
 	#queued: QueuedKind | null = null;
+	/** Identifies the operation that owns `#queued`. */
 	#queuedToken: object | null = null;
+	/** Promise of the open that `open()` shares while `#queued` is "open". */
 	#openP: Promise<void> | null = null;
+	/** Result of the close that `close()` shares while `#queued` is "close". */
 	#closeP: Promise<Error | null> | null = null;
 	/** Non-null only in the reconnecting state. */
 	#rc: ReconnectState | null = null;
@@ -393,49 +401,70 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	 * @param props - Universe (must be 0), data (1 to 512 bytes) and callback.
 	 */
 	send(props: SendProps): void {
-		const { universe = 0, data, callback }: Partial<SendProps> = props ?? {};
-		const callbacks: SendCallback[] =
-			typeof callback === "function" ? [callback] : [];
-		if (universe !== 0) {
-			complete(callbacks, SendStatus.error, invalidUniverseError());
-			return;
-		}
-		if (!isValidFrameData(data)) {
+		const route = this.#route;
+		let callbacks: SendCallback[] = [];
+		let frame: Uint8Array | null = null;
+		// Everything that reads the caller's input is guarded: a throwing getter
+		// or a Uint8Array whose length lies must not make send() throw.
+		try {
+			const input: Partial<SendProps> = props ?? {};
+			// Read first, so that it is called even if another field throws.
+			const callback = input.callback;
+			if (typeof callback === "function") callbacks = [callback];
+			const { universe = 0, data } = input;
+			if (universe !== 0) {
+				complete(callbacks, SendStatus.error, invalidUniverseError());
+				return;
+			}
+			if (!isValidFrameData(data)) {
+				complete(callbacks, SendStatus.error, invalidDataError());
+				return;
+			}
+			if (route !== "reject") {
+				const base = this.#comparisonBase();
+				if (base && frameEquals(base, data)) {
+					complete(callbacks, SendStatus.noChange);
+					return;
+				}
+				frame = normalizeFrame(data);
+			}
+		} catch {
 			complete(callbacks, SendStatus.error, invalidDataError());
 			return;
 		}
-		switch (this.#route) {
-			case "conn": {
-				const conn = this.#conn;
-				if (!conn) break;
-				const latest = conn.latestFrame;
-				if (latest && frameEquals(latest, data)) {
-					complete(callbacks, SendStatus.noChange);
-					return;
-				}
-				conn.submit(normalizeFrame(data), callbacks);
-				return;
-			}
-			case "hold": {
-				const held = this.#held;
-				if (held && frameEquals(held.frame, data)) {
-					complete(callbacks, SendStatus.noChange);
-					return;
-				}
-				// Replace the frame; earlier callbacks wait for the newer frame.
-				this.#held = {
-					frame: normalizeFrame(data),
-					callbacks: [...(held?.callbacks ?? []), ...callbacks],
-				};
-				return;
-			}
-			case "retain":
-				this.#held = { frame: normalizeFrame(data), callbacks: [] };
-				break;
-			case "reject":
-				break;
+		const conn = this.#conn;
+		if (route === "conn" && conn && frame) {
+			conn.submit(frame, callbacks);
+			return;
+		}
+		if (route === "hold" && frame) {
+			// Replace the frame; earlier callbacks wait for the newer frame.
+			this.#held = {
+				frame,
+				callbacks: [...(this.#held?.callbacks ?? []), ...callbacks],
+			};
+			return;
+		}
+		if (route === "retain" && frame) {
+			this.#held = { frame, callbacks: [] };
 		}
 		complete(callbacks, SendStatus.error, notOpenError());
+	}
+
+	/**
+	 * Returns the frame that `send()` compares new data with: the latest
+	 * frame of the connection, or the held frame before the port opens.
+	 * While reconnecting the frame is always replaced, so there is none.
+	 */
+	#comparisonBase(): Uint8Array | null {
+		switch (this.#route) {
+			case "conn":
+				return this.#conn?.latestFrame ?? null;
+			case "hold":
+				return this.#held?.frame ?? null;
+			default:
+				return null;
+		}
 	}
 
 	/**
@@ -532,7 +561,7 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 		this.#conn = null;
 		let error: Error | null = null;
 		if (conn) {
-			this.#state = PortState.closing;
+			// close() and changeOptions() already entered the closing state.
 			this.#closingConn = conn;
 			error = await conn.shutdown({ blackout, timeoutMs });
 			this.#closingConn = null;

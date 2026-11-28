@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ErrorCode, PortState, SendStatus } from "../src/enums";
 import { UsbProDMXError } from "../src/errors";
 import { buildPacket, normalizeFrame } from "../src/packet";
-import type { SendProps } from "../src/types";
+import type { SendCallback, SendProps } from "../src/types";
 import { control, enoent } from "./helpers/controllable-binding";
 import {
 	type CallbackRecorder,
@@ -299,6 +299,91 @@ describe("send while closed", () => {
 		).not.toThrow();
 		await tick(0);
 		expect(log.entries).toEqual([]);
+	});
+});
+
+describe("send with hostile input", () => {
+	/**
+	 * Creates a Uint8Array whose `length` property is replaced.
+	 * @param actual - Real number of bytes.
+	 * @param length - Getter of the reported length.
+	 */
+	function withLength(actual: number, length: () => number): Uint8Array {
+		const data = frame(7, actual);
+		Object.defineProperty(data, "length", { get: length });
+		return data;
+	}
+
+	/**
+	 * Builds props whose fields are getters.
+	 * @param fields - Getters of universe, data and callback.
+	 */
+	function getterProps(fields: {
+		universe?: () => unknown;
+		data?: () => unknown;
+		callback?: () => unknown;
+	}): SendProps {
+		const props = {};
+		for (const [key, get] of Object.entries(fields)) {
+			Object.defineProperty(props, key, { get, enumerable: true });
+		}
+		return props as SendProps;
+	}
+
+	/** Getter that throws. */
+	const boom = (): never => {
+		throw new Error("boom");
+	};
+
+	it("S23: reports ERR_INVALID_DATA asynchronously instead of throwing", async () => {
+		const { dmx, log } = await openDmx();
+		const results: CallbackRecorder[] = [];
+		const cases: ((callback: SendCallback) => SendProps)[] = [
+			(callback) => getterProps({ data: boom, callback: () => callback }),
+			(callback) => getterProps({ universe: boom, callback: () => callback }),
+			(callback) => ({ data: withLength(24, boom), callback }),
+			// Claims 24 bytes but holds 600: copying it fails.
+			(callback) => ({ data: withLength(600, () => 24), callback }),
+		];
+		for (const build of cases) {
+			const recorded = recorder();
+			results.push(recorded);
+			expect(() => dmx.send(build(recorded.callback))).not.toThrow();
+			expect(recorded.calls).toEqual([]);
+		}
+		expect(() => dmx.send(getterProps({ callback: boom }))).not.toThrow();
+		await tick(0);
+		for (const recorded of results) {
+			expect(recorded.calls).toHaveLength(1);
+			expect(errorCode(recorded)).toBe(ErrorCode.invalidData);
+		}
+		expect(framesOf(0)).toEqual([]);
+		expect(log.names).toEqual(["open"]);
+		// The instance keeps working.
+		const sent = send(dmx, frame(1));
+		await tick(0);
+		expect(statuses(sent)).toEqual([SendStatus.success]);
+	});
+
+	it("S23: also guards the input while holding and reconnecting", async () => {
+		control.openDelayMs = 10;
+		const { dmx } = createDmx({ keepAliveMs: 0, reconnect: true });
+		const held = recorder();
+		dmx.send({ data: withLength(600, () => 24), callback: held.callback });
+		send(dmx, frame(1));
+		await tick(10);
+		expect(errorCode(held)).toBe(ErrorCode.invalidData);
+		expect(framesOf(0)).toEqual([frame(1)]);
+		control.serialPorts[0]?.emit("error", new Error("EIO"));
+		expect(dmx.state).toBe(PortState.reconnecting);
+		const retained = recorder();
+		dmx.send({ data: withLength(600, () => 24), callback: retained.callback });
+		await tick(0);
+		expect(errorCode(retained)).toBe(ErrorCode.invalidData);
+		// The frame kept for the restore is unchanged.
+		await tick(510);
+		expect(dmx.state).toBe(PortState.open);
+		expect(framesOf(1)).toEqual([frame(1)]);
 	});
 });
 

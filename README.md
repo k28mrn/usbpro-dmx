@@ -258,7 +258,7 @@ Every error is a `UsbProDMXError` with a `code` (see `ErrorCode`) and, where use
 | `ERR_NO_PATH` | `noPath` | `open()` without a `path` |
 | `ERR_OPEN_FAILED` | `openFailed` | `open()`, or the `error` event of the automatic open and of `changeOptions()`. Also the callbacks of frames held while opening, and `error` of `reconnecting` events after a failed attempt |
 | `ERR_NOT_OPEN` | `notOpen` | `send()` callbacks while the port is closed, closing or reconnecting |
-| `ERR_INVALID_DATA` | `invalidData` | `send()` callbacks when `data` is not a `Uint8Array` of 1 to 512 bytes |
+| `ERR_INVALID_DATA` | `invalidData` | `send()` callbacks when `data` is not a `Uint8Array` of 1 to 512 bytes, or when reading the argument throws (for example, a throwing getter) |
 | `ERR_INVALID_UNIVERSE` | `invalidUniverse` | `send()` callbacks when `universe` is not 0 |
 | `ERR_DISCONNECTED` | `disconnected` | `send()` callbacks of frames being written when the port was lost, and `error` of the `close` event |
 | `ERR_CANCELED` | `canceled` | `open()` and held `send()` callbacks interrupted by `close()` or `changeOptions()`; frames not written before the `close()` timeout |

@@ -257,7 +257,7 @@ process.once("SIGTERM", () => close({ blackout: true }));
 | `ERR_NO_PATH` | `noPath` | `path` なしの `open()` |
 | `ERR_OPEN_FAILED` | `openFailed` | `open()`、自動 open と `changeOptions()` の `error` イベント。開いている途中に保持したフレームの callback。試行が失敗したあとの `reconnecting` イベントの `error` |
 | `ERR_NOT_OPEN` | `notOpen` | 閉じている・閉じている途中・再接続中の `send()` の callback |
-| `ERR_INVALID_DATA` | `invalidData` | `data` が 1〜512 バイトの `Uint8Array` でない `send()` の callback |
+| `ERR_INVALID_DATA` | `invalidData` | `data` が 1〜512 バイトの `Uint8Array` でない、または引数の読み取りが例外を投げた（例外を投げる getter など）`send()` の callback |
 | `ERR_INVALID_UNIVERSE` | `invalidUniverse` | `universe` が 0 でない `send()` の callback |
 | `ERR_DISCONNECTED` | `disconnected` | ポートを失ったときに書き込み中だったフレームの callback、`close` イベントの `error` |
 | `ERR_CANCELED` | `canceled` | `close()` や `changeOptions()` で中断された `open()` と保持中の `send()` の callback。`close()` のタイムアウトまでに書けなかったフレーム |
