@@ -1,6 +1,6 @@
 # リリース手順
 
-メンテナー（このリポジトリの作者）向けの手順です。初回の 0.1.0 だけは手元から `npm publish` し、2 回目以降はタグを push すると GitHub Actions（`.github/workflows/publish.yml`）が npm に公開します。
+メンテナー（このリポジトリの作者）向けの手順です。npm への公開は、タグの push で動く GitHub Actions（`.github/workflows/publish.yml`）が Trusted Publishing（OIDC）で行います。初回だけは、Trusted Publisher を登録するためにパッケージが registry に存在している必要があるので、先に手元から仮版（`0.1.0-rc.0`）を出し、本番の `0.1.0` は CI から出します。
 
 ## 仕組みの概要
 
@@ -14,22 +14,23 @@
 - **publish ジョブ**（`environment: npm`、権限は `contents: read` と `id-token: write`）
   - リポジトリの checkout も `npm ci` もせず、build ジョブの tarball だけをダウンロードして `npm publish ./<tarball> --ignore-scripts --access public --tag <dist-tag>` を実行します。OIDC のトークンを扱うジョブで、依存パッケージのコードやスクリプトを一切動かさないためです。
   - npm の認証は Trusted Publishing（OIDC）で行います。npm のトークンをリポジトリの secrets に置く必要はありません。
-  - 公開リポジトリから公開パッケージを Trusted Publishing で公開すると、provenance（ビルド元の証明）が自動で付きます。`--provenance` や `publishConfig.provenance` は不要です。初回の手元からの publish には provenance は付きません。
+  - 公開リポジトリから公開パッケージを Trusted Publishing で公開すると、provenance（ビルド元の証明）が自動で付きます。`--provenance` や `publishConfig.provenance` は不要です。手元から出す仮版には provenance は付きません。
 
-### Trusted Publishing の要件（npm 公式ドキュメントで確認した内容）
+### 公式ドキュメントと npm CLI で確認した内容
 
-出典: <https://docs.npmjs.com/trusted-publishers>、<https://docs.npmjs.com/cli/v11/commands/npm-trust>、<https://docs.npmjs.com/cli/v11/commands/npm-publish>、<https://github.blog/changelog/2026-10-02-unvalidated-npm-trusted-publishing-configurations-now-expire>
+出典: <https://docs.npmjs.com/trusted-publishers>、<https://docs.npmjs.com/cli/v11/commands/npm-trust>、<https://docs.npmjs.com/cli/v11/commands/npm-publish>、<https://github.blog/changelog/2026-10-02-unvalidated-npm-trusted-publishing-configurations-now-expire>（2026-11-29 に確認）
 
-- npm CLI 11.5.1 以上、Node.js 22.14.0 以上が必要です。`publish.yml` は Node 24 を使います（Node 24.5.0 以降は npm 11.5.1 以上を同梱。2026-11 時点の GitHub のランナーは Node 24.22.3 / npm 11.19.1）。
+- Trusted Publishing には npm CLI 11.5.1 以上と Node.js 22.14.0 以上が必要です。`publish.yml` は Node 24 を使います（Node 24.5.0 以降は npm 11.5.1 以上を同梱。2026-11 時点の GitHub のランナーは Node 24.22.3 / npm 11.19.1）。
 - ワークフローに `id-token: write` の権限が必要です（publish ジョブに設定済み）。
 - GitHub がホストするランナーだけが対象です。セルフホストランナーには対応していません。
-- package.json の `repository.url` が GitHub のリポジトリと一致している必要があります。
-- Trusted Publisher の設定は保存時には検証されず、publish したときに初めてエラーになります。項目はすべて大文字・小文字を区別します。
-- **新しく作った Trusted Publisher の設定は、作成から 2 日（48 時間）以内に最初の publish に成功しないと失効します。** 失効した設定は使えず、編集もできません。削除して作り直すと、また 2 日の猶予が始まります。一度 publish に成功した設定は失効しません。
-- 2026 年 9 月 3 日以降に作った設定で既定で許可されるのは `npm stage publish`（承認待ちの公開）だけです。`publish.yml` は `npm publish` で直接公開するので、登録時に「Allowed actions」で `npm publish` を許可する必要があります。
+- package.json の `repository.url` が GitHub のリポジトリと一致している必要があります（大文字・小文字も区別）。
+- Trusted Publisher の設定は保存時には検証されず、publish したときに初めてエラーになります。項目はすべて大文字・小文字を区別し、完全に一致している必要があります。
+- **新しく作った Trusted Publisher の設定は、作成から 48 時間（2 日）以内に最初の publish に成功しないと失効します。** 最初の publish に成功すると検証済みになり、以後は失効しません。失効した設定は使えず、編集もできません。削除して作り直すと、また 48 時間の猶予が始まります。
+- 2026 年 9 月 3 日より後に作った設定は、既定では `npm stage publish`（承認待ちの公開）しか許可しません。`publish.yml` は `npm publish` で直接公開するので、登録時に **Allowed actions** で `npm publish` を許可します。
+- 設定するには、パッケージがすでに registry に存在している必要があります（`npm trust` のドキュメントに明記。web 画面もパッケージの設定画面から登録する）。
 - `npm publish ./<file>.tgz` のように tarball を指定して公開できます（相対パスは `./` で始める）。npm CLI 11.19.1 のソースで次のことを確認しました。
   - OIDC のトークン交換は、ディレクトリでも tarball でも同じように、tarball の中の package.json の `name` に対して行われる。
-  - provenance の自動付与も同じで、tarball の sha512 を subject として署名される。条件は、GitHub Actions の OIDC トークンの `repository_visibility` が `public` で、registry 上のパッケージが公開であること。
+  - provenance の自動付与も同じで、tarball の sha512 を subject として署名される。条件は、GitHub Actions の OIDC トークンの `repository_visibility` が `public` で、registry 上のパッケージが公開であること（だから初回は仮版で先にパッケージを作っておく）。
   - tarball を公開するときは `prepublishOnly` などのライフサイクルスクリプトは動かない（`--ignore-scripts` は念のための明示）。
   - プレリリースのバージョンは `--tag` を付けないと公開を拒否される。
 
@@ -39,13 +40,14 @@
 
 - npm のアカウントで 2 要素認証（2FA）を有効にしておく。
 - `gh auth status` で GitHub CLI にログインしていることを確認する。
-- 作業ブランチ（docs-ci など）が main にマージ済みで、main が clean であること。
+- 手元の npm が 11.15.0 以上であること（`npm trust` を使う場合）。`npm --version` で確認する。
+- 手順 3〜5 は続けて行う。手順 4 で Trusted Publisher を登録してから 48 時間以内に手順 5 の CI の publish を成功させる必要があるため、時間に余裕があるときに始める。
 
-### 1. 実機確認
+### 1. 実機確認と修正、CHANGELOG、push と CI
 
 `docs/hardware-check.ja.md` に沿って、実機で 17 項目を確認します。すべて PASS（INFO・記録項目を除く）になったら、結果を記録します。失敗した項目があれば、修正してからやり直します。
 
-### 2. リリース前の確認
+作業ブランチが main にマージ済みで、main が clean であることを確認してから、リリース前の確認をします。
 
 ```sh
 git switch main
@@ -57,13 +59,13 @@ npm pack --dry-run
 - `npm run check` がすべて成功すること。
 - `npm pack --dry-run` の一覧に `dist/`、`src/`、`README.md`、`README.ja.md`、`LICENSE`、`package.json` が入り、`test/`、`examples/`、`docs/` が入っていないこと。
 
-CHANGELOG.md の `## [0.1.0] - Unreleased` を公開日（例: `## [0.1.0] - 2026-12-01`）に書き換えてコミットします。
+CHANGELOG.md の `## [0.1.0] - Unreleased` を公開予定日（例: `## [0.1.0] - 2026-12-01`）に書き換えてコミットします。
 
 ```sh
 git commit -am "変更: 0.1.0 の公開日を CHANGELOG に記載"
 ```
 
-### 3. GitHub リポジトリの作成と push
+GitHub にリポジトリを作って push し、CI が通ることを確認します。
 
 ```sh
 gh repo create k28mrn/usbpro-dmx --public --source . --remote origin --push \
@@ -74,26 +76,38 @@ gh run watch   # CI の完了を待つ
 
 CI（check ジョブと test マトリクス）がすべて成功することを確認します。README の CI バッジもここで有効になります。
 
-### 4. npm にログイン
+### 2. パッケージ名が空いていることを確認する
 
 ```sh
-npm login     # ブラウザで認証する
-npm whoami    # 自分のユーザー名が出ることを確認
-```
-
-### 5. 手元から publish
-
-```sh
-npm publish
 npm view usbpro-dmx
 ```
 
-- `prepublishOnly` で `npm run check` が走ってから公開されます。2FA のワンタイムパスワードを求められたら入力します。
-- `npm view usbpro-dmx` で `0.1.0` が見えることを確認します。
+`npm error code E404`（`404 Not Found`）になれば、名前は空いています。ほかの人がすでに公開していたら、ここで止めて名前を考え直してください。
 
-### 6. Trusted Publisher の登録
+### 3. 手元から仮版を出す
 
-npmjs.com でパッケージのページを開き、**Settings** の **Trusted Publisher** の節で、**Select your publisher** から **GitHub Actions** を選んで、次のとおり入力します。
+パッケージを registry に作るためだけの仮版 `0.1.0-rc.0` を、`next` の dist-tag で公開します。package.json と package-lock.json の変更はコミットせず、すぐに戻します。
+
+```sh
+npm login                                      # ブラウザで認証する
+npm whoami                                     # 自分のユーザー名が出ることを確認
+npm version 0.1.0-rc.0 --no-git-tag-version    # package.json と package-lock.json の version を変える
+npm publish --tag next                         # prepublishOnly で npm run check が走ってから公開される
+git checkout -- package.json package-lock.json # version を 0.1.0 に戻す
+git status                                     # clean であることを確認
+npm view usbpro-dmx versions                   # 0.1.0-rc.0 が出ること
+```
+
+- 2FA のワンタイムパスワードを求められたら入力します。
+- 新しいパッケージを最初に公開すると、`--tag next` を付けても `latest` が仮版を指すことがあります。手順 6 で `0.1.0` に向いたことを確認します。
+
+### 4. Trusted Publisher を登録する（すぐに）
+
+仮版の公開でパッケージが registry に存在する状態になったので、すぐに登録します。**登録した時点から 48 時間の猶予が始まります。**
+
+先に GitHub 側に Environment `npm` を作っておきます（任意ですが推奨。§「Environment `npm` の設定」）。作らなくても、ワークフローが初めて `environment: npm` のジョブを動かしたときに、保護ルールのない Environment が自動で作られます。
+
+**web 画面で登録する場合**: npmjs.com でパッケージのページを開き、**Settings** の **Trusted Publisher** の節で、**Select your publisher** から **GitHub Actions** を選んで、次のとおり入力して保存します。
 
 | 項目 | 入力する値 |
 |---|---|
@@ -103,36 +117,62 @@ npmjs.com でパッケージのページを開き、**Settings** の **Trusted P
 | Environment name | `npm`（`publish.yml` の publish ジョブの `environment: npm` と一致させる） |
 | Allowed actions | `npm publish` を許可する（`npm stage publish` は常に許可される。`npm dist-tag` は不要） |
 
-保存したあと、同じ画面（**Packages** → **usbpro-dmx** → **Settings** → **Trusted publishing**）で設定を確認できます。
+保存したあと、**Packages** → **usbpro-dmx** → **Settings** → **Trusted publishing** で設定を確認できます。
 
-CLI でも登録できます（npm 11.15.0 以上と 2FA が必要。パッケージが公開済みであること）。
+**CLI で登録する場合**（npm 11.15.0 以上、2FA が有効なアカウントでログイン済みであること）:
 
 ```sh
 npm trust github usbpro-dmx --file publish.yml --repo k28mrn/usbpro-dmx --env npm --allow-publish
 npm trust list usbpro-dmx
 ```
 
-### 7. `v0.1.0` タグの push
+- `npm trust` のドキュメントでは、CLI で扱える設定はパッケージごとに 1 つです。CLI で作り直すときは `npm trust list usbpro-dmx` で ID を調べ、`npm trust revoke usbpro-dmx --id <ID>` で消してから登録します。
+- `--allow-publish` か `--allow-stage-publish` のどちらかが必須です。この手順では `--allow-publish` を指定します。
+
+### 5. 48 時間以内に `v0.1.0` タグを push する
+
+package.json の `version` が `0.1.0` の main のコミットにタグを付けて push します。
 
 ```sh
+git switch main
+git pull
+node -p "require('./package.json').version"   # 0.1.0
 git tag v0.1.0
 git push origin v0.1.0
 gh run watch
 ```
 
-`publish.yml` の build ジョブが動き、「Check that the tag matches package.json」が成功し、「Skip if the version is already published」で `usbpro-dmx@0.1.0 is already on npm. Skipping publish.` と出て、残りのステップと publish ジョブが飛ばされて成功することを確認します。
+- build ジョブがタグと version の一致を検査し、`npm run check` と `npm pack` を行います。
+- Environment `npm` に必須の承認者を設定している場合、publish ジョブは承認待ちで止まります。ワークフローの実行画面の **Review deployments** から `npm` を選び、**Approve and deploy** で承認します。
+- publish ジョブが OIDC で `0.1.0` を公開します。これで Trusted Publisher の設定が検証済みになり、`0.1.0` には provenance が付きます。
 
-**注意:** このスキップでは publish しないので、手順 6 の Trusted Publisher の設定は検証されません。2 日以内に CI から publish しなければ、設定は失効します。失効しても困るのは次回のリリースだけなので、次回の手順 3 で状態を確かめて作り直してください。
-
-### 8. 仕上げ（推奨）
-
-- npmjs.com のパッケージの **Settings** → **Publishing access** で **Require two-factor authentication and disallow tokens** を選び、**Update Package Settings** で保存します。トークンでの publish を禁止しても、Trusted Publishing には影響しません。
-- 初回の publish のためだけに作った npm のトークンがあれば、無効にします。
-- 必要なら GitHub Release を作ります。
+### 6. 確認と後始末
 
 ```sh
-gh release create v0.1.0 --title v0.1.0 --notes "First release. See CHANGELOG.md."
+npm view usbpro-dmx@0.1.0 dist.attestations   # provenance の predicateType（https://slsa.dev/provenance/v1）が出る
+npm dist-tag ls usbpro-dmx                    # latest: 0.1.0 になっていること
 ```
+
+- npmjs.com のパッケージのページにも provenance（ビルド元の GitHub Actions の実行）が表示されることを確認します。
+- `latest` が `0.1.0` を指していなければ、`npm dist-tag add usbpro-dmx@0.1.0 latest` で直します。
+- 任意で、仮版を非推奨にします（インストールしようとした人に警告が出ます）。
+
+  ```sh
+  npm deprecate usbpro-dmx@0.1.0-rc.0 "Pre-release made only to register the package. Use 0.1.0 or later."
+  ```
+
+- npmjs.com のパッケージの **Settings** → **Publishing access** で **Require two-factor authentication and disallow tokens** を選び、**Update Package Settings** で保存します。トークンでの publish を禁止しても、Trusted Publishing には影響しません。
+- 仮版の publish のためだけに作った npm のトークンがあれば、無効にします。
+- 必要なら GitHub Release を作ります。
+
+  ```sh
+  gh release create v0.1.0 --title v0.1.0 --notes "First release. See CHANGELOG.md."
+  ```
+
+### CI の publish が失敗した場合
+
+- **48 時間以内に直して再実行します。** 原因（下の「失敗したとき」の表）を直したら、Actions の画面から失敗した実行を再実行します。ワークフローやソースを直した場合は、タグを付け直して push します（`git push --delete origin v0.1.0`、`git tag -d v0.1.0` のあと、手順 5 をやり直す）。
+- **48 時間以内に直せなければ**、手元から `0.1.0` を出します（`npm publish`。この版には provenance は付きません）。Trusted Publisher の設定は失効するので、次のリリースの直前に削除して作り直し、作り直してから 48 時間以内にそのリリースのタグを push します。
 
 ## Environment `npm` の設定
 
@@ -174,13 +214,9 @@ gh pr create --fill
 # CI の成功を確認してからマージする
 ```
 
-バージョンの上げ方は Semantic Versioning に従います。0.x の間は、互換性を壊す変更で minor（0.1.x → 0.2.0）、それ以外で patch を上げます。
+バージョンの上げ方は Semantic Versioning に従います。0.x の間は、互換性を壊す変更で minor（0.1.x → 0.2.0）、それ以外で patch を上げます。プレリリース（例: `0.2.0-beta.1`）は `next` の dist-tag で公開されます。
 
-### 3. Trusted Publisher の状態を確認する
-
-npmjs.com の **Settings** → **Trusted publishing** で、設定が失効していないかを確認します。初回のあと一度も CI から publish していない場合は、2 日で失効しています。失効していたら削除して作り直し（初回の手順 6 と同じ値）、**作り直してから 2 日以内に**次の手順でタグを push します。
-
-### 4. タグを push する
+### 3. タグを push する
 
 ```sh
 git switch main
@@ -192,15 +228,17 @@ gh run watch
 
 - タグは、package.json の `version` が `0.1.1` になっている main のコミットに付けてください。
 - Environment `npm` に必須の承認者を設定している場合は、publish ジョブが承認待ちになります。実行画面の **Review deployments** から `npm` を選び、**Approve and deploy** で承認します。
+- 初回の `0.1.0` を CI から出せず手元から出した場合は、タグを push する前に Trusted Publisher の設定が失効していないか（npmjs.com の **Settings** → **Trusted publishing**）を確認し、失効していれば削除して作り直してから 48 時間以内に push します。
 
-### 5. 公開を確認する
+### 4. 公開を確認する
 
 ```sh
-npm view usbpro-dmx version   # 0.1.1
-npm view usbpro-dmx dist-tags
+npm view usbpro-dmx version                    # 0.1.1
+npm dist-tag ls usbpro-dmx
+npm view usbpro-dmx@0.1.1 dist.attestations    # provenance が付いていること
 ```
 
-npmjs.com のパッケージのページに provenance（ビルド元の GitHub Actions の実行）が表示されることも確認します。必要なら GitHub Release を作ります。
+必要なら GitHub Release を作ります。
 
 ```sh
 gh release create v0.1.1 --title v0.1.1 --notes "See CHANGELOG.md."
