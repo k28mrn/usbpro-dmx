@@ -22,21 +22,42 @@
 // Manual steps (unplugging cables, watching the fixture) are prompted in the
 // terminal. A Markdown table with the results and measurements is printed at
 // the end. The exit code is 1 when an item failed or the run was interrupted.
+// When an item throws or the run is interrupted, every port that is still
+// open is blacked out (all channels 0) and closed.
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import {
+	existsSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	statSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import { dirname, join } from "node:path";
 import process from "node:process";
 import { createInterface } from "node:readline/promises";
-import { setTimeout as delay } from "node:timers/promises";
+import {
+	setTimeout as delay,
+	setImmediate as immediate,
+} from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { ErrorCode, PortState, SendStatus, UsbProDMX } from "usbpro-dmx";
+import {
+	ErrorCode,
+	MAX_CHANNELS,
+	PortState,
+	SendStatus,
+	UsbProDMX,
+} from "usbpro-dmx";
 
 const ITEM_COUNT = 17;
 const MIB = 1024 * 1024;
+/** How long the process may stay alive after the summary before it is ended. */
+const EXIT_GUARD_MS = 5000;
+/** Waits before close() in item 10, so that close() lands in the OS open. */
+const OPEN_WAITS = ["setImmediate", 1, 2, 3, 5];
 
 const USAGE = `Usage: node examples/hardware-check.mjs --path <port> [options]
 
@@ -59,6 +80,7 @@ for (const [ch, value] of args.pairs) {
  *   title: string,
  *   status: "PASS" | "FAIL" | "SKIP" | "INFO",
  *   metrics: string[],
+ *   detection: string[],
  *   notes: string[],
  * }} ItemResult
  */
@@ -75,6 +97,15 @@ const env = {};
 let rl;
 /** Set once the run is finishing or aborting. */
 let stopping = false;
+/** Aborted when the run stops, so that every wait of an item ends at once. */
+const stopper = new AbortController();
+/**
+ * The item that is running, so that abort() can wait for it to unwind.
+ * @type {Promise<void> | null}
+ */
+let running = null;
+/** Set once the summary is printed. Later log lines are dropped. */
+let summaryPrinted = false;
 const scriptStartedAt = performance.now();
 
 const ITEMS = [
@@ -110,10 +141,13 @@ const ITEMS = [
  */
 async function main() {
 	Object.assign(env, collectEnvironment());
+	const staleBuild = isBuildStale();
+	if (staleBuild) env.Build = "dist/ is older than src/";
 	if (!(await isPresent())) {
 		console.error(`Port not found: ${args.path}\n`);
 		printPorts(await UsbProDMX.list());
-		process.exit(1);
+		process.exitCode = 1;
+		return;
 	}
 
 	rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -138,12 +172,21 @@ async function main() {
 	for (const [key, value] of Object.entries(env)) {
 		console.log(`  ${key}: ${value}`);
 	}
+	if (staleBuild) {
+		console.log(
+			"\nWarning: dist/ is older than src/, so this run would check an old build. Run `npm run build` first.",
+		);
+	}
 
 	for (const item of ITEMS) {
+		// abort() records the interrupted item and prints the summary.
+		if (stopping) return;
 		if (args.only.has(item.id)) {
-			await runItem(item);
+			running = runItem(item);
+			await running;
 		}
 	}
+	if (stopping) return;
 
 	stopping = true;
 	rl.close();
@@ -162,9 +205,17 @@ async function runItem(item) {
 		title: item.title,
 		status: "PASS",
 		metrics: [],
+		detection: [],
 		notes: [],
 	};
-	const answer = await ask("Press Enter to start, or type s to skip: ");
+	/** @type {string} */
+	let answer;
+	try {
+		answer = await ask("Press Enter to start, or type s to skip: ");
+	} catch (error) {
+		if (stopping) return;
+		throw error;
+	}
 	if (answer.toLowerCase() === "s") {
 		result.status = "SKIP";
 		results.push(result);
@@ -175,21 +226,25 @@ async function runItem(item) {
 	try {
 		await item.run();
 	} catch (error) {
+		// After abort(), every wait ends with an AbortError. check() ignores it,
+		// because abort() has already recorded the item.
 		check(false, "", errorText(error));
 	} finally {
+		// Turns the fixture off if the item ended before closing its ports.
 		await closeAllLive();
 		current = null;
 	}
-	// abort() has already recorded the interrupted item.
 	if (stopping) return;
 	results.push(result);
 	log(`Result: ${result.status}`);
 }
 
 /**
- * Prints the summary and exits with 1 when any item failed.
+ * Prints the summary and sets the exit code to 1 when any item failed.
  */
 function finish() {
+	// Ends waits left behind by a failed item, such as an event timeout.
+	stopper.abort();
 	printSummary();
 	// Timers left behind after every port was closed point to a leak.
 	const timers = process
@@ -199,27 +254,49 @@ function finish() {
 		console.log(`\nNote: ${timers} timer(s) still active after closing.`);
 	}
 	const failed = results.some((result) => result.status === "FAIL");
-	process.exit(failed ? 1 : 0);
+	endProcess(failed ? 1 : 0);
 }
 
 /**
- * Stops the run, closes every port and prints what was collected so far.
+ * Stops the run, turns the fixture off, closes every port and prints what
+ * was collected so far.
  * @param {string} reason
  */
 async function abort(reason) {
 	if (stopping) return;
 	stopping = true;
-	console.log(`\n${reason}. Closing ports...`);
+	console.log(`\n${reason}. Turning the fixture off and closing ports...`);
 	if (current) {
 		current.status = "FAIL";
 		current.notes.push(reason.split("\n")[0] ?? reason);
 		results.push(current);
 		current = null;
 	}
+	// End the waits of the running item, and let it close its ports first,
+	// so that it cannot reopen a port after the cleanup below.
+	stopper.abort();
+	await withTimeout(running ?? Promise.resolve(), 5000, undefined);
 	await withTimeout(closeAllLive(), 3000, undefined);
 	rl?.close();
 	printSummary();
-	process.exit(1);
+	endProcess(1);
+}
+
+/**
+ * Lets the process exit by itself, so that piped output (`| tee`) is not cut
+ * off. A handle that is still open would keep it alive, so an unref'd timer
+ * ends the process after a while as a fallback.
+ * @param {number} code
+ */
+function endProcess(code) {
+	process.exitCode = code;
+	setTimeout(() => {
+		const handles = process.getActiveResourcesInfo().join(", ");
+		console.error(
+			`Forcing exit after ${EXIT_GUARD_MS / 1000} s. Still active: ${handles}`,
+		);
+		process.exit();
+	}, EXIT_GUARD_MS).unref();
 }
 
 // ---------------------------------------------------------------------------
@@ -266,11 +343,11 @@ async function itemBasicOutput() {
 
 	log("Stepping the level 64 -> 255 -> 0 -> 255 (1 s each), then fading.");
 	for (const level of [64, 255, 0, 255]) {
-		await delay(1000);
+		await sleep(1000);
 		await expectSuccess(dmx, frame(level), `level ${level}`);
 	}
 	const animation = startAnimation(dmx);
-	await delay(4000);
+	await sleep(4000);
 	await animation.stop();
 	check(
 		animation.stats.error === 0,
@@ -314,7 +391,7 @@ async function itemStaticScene() {
 	log("Holding a static scene for 60 s. Watch for flicker or dropouts.");
 	for (let left = 60; left > 0; left -= 10) {
 		log(`${left} s left`);
-		await delay(10_000);
+		await sleep(10_000);
 	}
 	check(
 		recorder.count("close") === 0,
@@ -331,6 +408,15 @@ async function itemStaticScene() {
 async function itemShortFrames() {
 	const highest = Math.max(args.dimmer, ...args.pairs.map(([ch]) => ch));
 	const length = Math.max(15, highest);
+	if (length >= MAX_CHANNELS) {
+		// The short frame would equal the 512-channel frame, so every switch
+		// would be noChange: the item cannot judge anything.
+		setStatus("INFO");
+		const note = `fixture uses channel ${highest}, so no frame shorter than ${MAX_CHANNELS} ch can light it; length switching cannot be judged`;
+		log(note);
+		current?.notes.push(note);
+		return;
+	}
 	if (length > 15) {
 		current?.notes.push(
 			`fixture uses channels up to ${highest}, so the short frame is ${length} ch`,
@@ -356,7 +442,7 @@ async function itemShortFrames() {
 	for (let i = 0; i < 10; i += 1) {
 		const sent = await sendFrame(dmx, i % 2 === 0 ? frame(255) : short);
 		if (sent.status !== SendStatus.success) failures += 1;
-		await delay(500);
+		await sleep(500);
 	}
 	check(
 		failures === 0,
@@ -388,7 +474,7 @@ async function itemThroughput() {
  */
 async function measureThroughput(dmx, label) {
 	await sendFrame(dmx, frame(0));
-	await delay(500);
+	await sleep(500);
 
 	// 1000 frames in one go. Neighbours always differ and the last one is full.
 	const burstStartedAt = performance.now();
@@ -411,7 +497,7 @@ async function measureThroughput(dmx, label) {
 
 	log(`${label}: streaming at 200 Hz for 10 s.`);
 	const stream = startAnimation(dmx, 200);
-	await delay(10_000);
+	await sleep(10_000);
 	await stream.stop();
 	const { stats } = stream;
 	const average = stats.totalLatencyMs / Math.max(1, stats.completed);
@@ -452,6 +538,8 @@ async function itemCloseOpen() {
 	/** @type {string[]} */
 	const failures = [];
 	for (let cycle = 1; cycle <= 20; cycle += 1) {
+		// The loop never waits, so check here that the run is still going.
+		stopper.signal.throwIfAborted();
 		const startedAt = performance.now();
 		try {
 			if (cycle <= 10) {
@@ -509,12 +597,12 @@ async function itemChange() {
 		}
 		durations.push(performance.now() - startedAt);
 		// Keep the blackout visible for a moment.
-		await delay(200);
+		await sleep(200);
 		const sent = await sendFrame(dmx, frame(255));
 		if (sent.status !== SendStatus.success) {
 			failures.push(`cycle ${cycle}: ${describeSend(sent)}`);
 		}
-		await delay(300);
+		await sleep(300);
 	}
 	metric("changeOptions", summarizeDurations(durations));
 	check(
@@ -530,19 +618,72 @@ async function itemChange() {
 }
 
 /**
- * Item 10: new, immediate close(), then a new instance on the same path.
+ * Item 10: new, close() before the open finishes, then a new instance on the
+ * same path. Odd cycles call close() right after new, before the OS open
+ * starts. Even cycles wait a little first, so that close() cancels an OS
+ * open in progress.
  */
 async function itemNewCloseNew() {
+	/**
+	 * Results of one way of calling close(). `late` counts the cycles whose
+	 * OS open finished before close(), so that nothing was canceled.
+	 * @typedef {{ label: string, runs: number, passed: number, late: number, closeMs: number[] }} Form
+	 */
+	/** @type {(label: string) => Form} */
+	const newForm = (label) => ({
+		label,
+		runs: 0,
+		passed: 0,
+		late: 0,
+		closeMs: [],
+	});
+	const sync = newForm("close() right after new");
+	const inOpen = newForm("close() during the OS open");
 	/** @type {number[]} */
 	const durations = [];
 	/** @type {string[]} */
 	const failures = [];
 	for (let cycle = 1; cycle <= 20; cycle += 1) {
+		const form = cycle % 2 === 0 ? inOpen : sync;
+		const failuresBefore = failures.length;
 		const startedAt = performance.now();
 		const canceled = createDmx(baseOptions(), `item10-${cycle}a`);
+		let wait = "none";
+		if (form === inOpen) {
+			// The OS open starts in the microtasks after new, so any of these
+			// waits lets it begin. Varying the wait spreads close() over it.
+			const step = OPEN_WAITS[(cycle / 2 - 1) % OPEN_WAITS.length];
+			if (typeof step === "number") {
+				wait = `${step} ms`;
+				await sleep(step);
+			} else {
+				wait = step;
+				await immediate();
+			}
+		}
+		const stateAtClose = canceled.dmx.state;
+		const closeStartedAt = performance.now();
 		await closeDmx(canceled.dmx);
-		if (canceled.recorder.events.length > 0) {
-			const names = canceled.recorder.events.map((event) => event.name);
+		const closeMs = performance.now() - closeStartedAt;
+		form.closeMs.push(closeMs);
+		log(
+			`cycle ${cycle}: ${form.label} (wait ${wait}), state ${stateAtClose}, close() took ${formatMs(closeMs)}`,
+		);
+		const names = canceled.recorder.events.map((event) => event.name);
+		let canceledOpen = true;
+		if (stateAtClose === PortState.open) {
+			// The OS open won the race: `open` and `close` are expected, but
+			// this cycle did not cancel anything.
+			canceledOpen = false;
+			form.late += 1;
+			if (names.includes("error")) {
+				failures.push(`cycle ${cycle}: instance emitted ${names}`);
+			}
+		} else if (stateAtClose !== PortState.opening) {
+			failures.push(
+				`cycle ${cycle}: state ${stateAtClose} before close(), events ${names}`,
+			);
+		} else if (names.length > 0) {
 			failures.push(`cycle ${cycle}: canceled instance emitted ${names}`);
 		}
 
@@ -563,6 +704,18 @@ async function itemNewCloseNew() {
 			failures.push(`cycle ${cycle}: ${errorText(error)}`);
 		}
 		await closeDmx(next.dmx, { blackout: cycle === 20 });
+		form.runs += 1;
+		if (failures.length === failuresBefore && canceledOpen) form.passed += 1;
+	}
+	for (const form of [sync, inOpen]) {
+		const late =
+			form.late > 0
+				? `, ${form.late} too late to cancel (the open had finished; not a failure)`
+				: "";
+		metric(
+			form.label,
+			`${form.passed}/${form.runs} passed${late}, close() ${summarizeDurations(form.closeMs)}`,
+		);
 	}
 	metric("new + close + new", summarizeDurations(durations));
 	check(
@@ -570,6 +723,13 @@ async function itemNewCloseNew() {
 		"20 cycles without lock errors",
 		`${failures.length} of 20 cycles failed: ${failures.join(", ")}`,
 	);
+	if (inOpen.late === inOpen.runs) {
+		// Nothing failed, but the case this item is about was never reached.
+		setStatus("INFO");
+		current?.notes.push(
+			"every OS open finished before close(), so canceling an open in progress was not checked",
+		);
+	}
 }
 
 /**
@@ -590,6 +750,9 @@ async function itemUnplug() {
 		"detect",
 		`${formatMs(closeEvent.t - goneAt)} after the port vanished`,
 	);
+	const detection = describeDetection(closeEvent.payload);
+	log(`detected by ${detection}`);
+	current?.detection.push(detection);
 	check(
 		closeEvent.payload.disconnected === true &&
 			closeEvent.payload.willReconnect === false,
@@ -597,7 +760,7 @@ async function itemUnplug() {
 		`unexpected close payload: ${describeEvent("close", closeEvent.payload)}`,
 	);
 
-	await delay(2000);
+	await sleep(2000);
 	check(recorder.count("error") === 0, "no error event after unplugging");
 	check(
 		dmx.state === PortState.closed,
@@ -634,6 +797,11 @@ async function itemReconnect() {
 	const detect = [];
 	/** @type {number[]} */
 	const recover = [];
+	/**
+	 * Cycles grouped by how the loss was detected.
+	 * @type {Map<string, number[]>}
+	 */
+	const detections = new Map();
 
 	for (let cycle = 1; cycle <= 5; cycle += 1) {
 		const animated = cycle >= 4;
@@ -649,6 +817,15 @@ async function itemReconnect() {
 			recorder.waitFor("close", { since, timeoutMs: 120_000 }),
 		]);
 		detect.push(closeEvent.t - goneAt);
+		const detection = describeDetection(closeEvent.payload);
+		log(`detected by ${detection}`);
+		detections.set(detection, [...(detections.get(detection) ?? []), cycle]);
+		// Updated every cycle, so that a later failure keeps what was seen.
+		if (current) {
+			current.detection = [...detections].map(
+				([text, cycles]) => `cycle ${cycles.join(", ")}: ${text}`,
+			);
+		}
 		check(
 			closeEvent.payload.disconnected && closeEvent.payload.willReconnect,
 			"close { disconnected: true, willReconnect: true }",
@@ -676,7 +853,7 @@ async function itemReconnect() {
 
 		if (animation) {
 			const before = animation.stats.success;
-			await delay(1000);
+			await sleep(1000);
 			check(
 				animation.stats.success > before,
 				"animation frames are written again",
@@ -704,7 +881,7 @@ async function itemDmxCable() {
 		"The fixture is animating. Unplug the DMX cable only, wait about 5 s, plug it back in, then press Enter.",
 	);
 	const before = animation.stats.success;
-	await delay(2000);
+	await sleep(2000);
 	await confirm("Is the fixture animating again?");
 	await animation.stop();
 	check(
@@ -729,7 +906,7 @@ async function itemDmxCable() {
 async function itemBlackout() {
 	const first = await openDmx(baseOptions(), "item14-blackout");
 	await expectSuccess(first.dmx, frame(255), "frame");
-	await delay(1000);
+	await sleep(1000);
 	/** @type {Error | null | undefined} */
 	let callbackError;
 	await first.dmx.close({ blackout: true }, (error) => {
@@ -745,7 +922,7 @@ async function itemBlackout() {
 
 	const second = await openDmx(baseOptions(), "item14-plain");
 	await expectSuccess(second.dmx, frame(255), "frame");
-	await delay(1000);
+	await sleep(1000);
 	await closeDmx(second.dmx);
 	await confirm("Is the fixture still lit after a plain close()?");
 
@@ -772,8 +949,13 @@ async function itemExitWithoutClose() {
 
 	log("Starting a child process that sends a frame and never calls close().");
 	const startedAt = performance.now();
+	// The signal kills the child if the run stops, so it cannot hold the port.
 	const child = spawn(process.execPath, childArgs, {
 		stdio: ["ignore", "pipe", "pipe"],
+		signal: stopper.signal,
+	});
+	child.on("error", (error) => {
+		if (!stopping) log(`child error: ${errorText(error)}`);
 	});
 	/** @type {Promise<{ code: number | null, signal: string | null, t: number }>} */
 	const exited = new Promise((resolve) => {
@@ -867,7 +1049,7 @@ async function itemLongRun() {
 	let nextReport = 60_000;
 	while (performance.now() - startedAt < durationMs) {
 		const left = durationMs - (performance.now() - startedAt);
-		await delay(Math.min(10_000, left));
+		await sleep(Math.min(10_000, left));
 		globalThis.gc?.();
 		const { heapUsed, rss } = process.memoryUsage();
 		const t = performance.now() - startedAt;
@@ -968,6 +1150,8 @@ function frame(level) {
  * @param {string} label
  */
 function createDmx(options, label) {
+	// Never open a new port once the run is stopping.
+	stopper.signal.throwIfAborted();
 	const dmx = new UsbProDMX({ ...options, path: args.path });
 	live.add(dmx);
 	const recorder = new Recorder(dmx, label);
@@ -997,12 +1181,24 @@ async function closeDmx(dmx, options = {}) {
 }
 
 /**
- * Closes every instance that is still alive. close() never rejects.
+ * Blacks out and closes every instance that is still alive, so that an item
+ * that threw or was interrupted does not leave the fixture lit. close() never
+ * rejects.
  */
 async function closeAllLive() {
 	const instances = [...live];
 	live.clear();
-	await Promise.all(instances.map((dmx) => dmx.close({ timeoutMs: 1000 })));
+	await Promise.all(
+		instances.map((dmx) =>
+			dmx.close({ blackout: true, timeoutMs: 1000 }, (error) => {
+				if (!error) return;
+				// For example ERR_CLOSE_TIMEOUT: the blackout may not be written.
+				const message = `closing a leftover port: ${errorText(error)}`;
+				log(message);
+				current?.notes.push(message);
+			}),
+		),
+	);
 }
 
 /**
@@ -1021,7 +1217,7 @@ async function retryOpen(dmx, timeoutMs) {
 			return performance.now();
 		} catch (error) {
 			lastError = error;
-			await delay(250);
+			await sleep(250);
 		}
 	}
 	throw new Error(
@@ -1095,12 +1291,16 @@ function startAnimation(dmx, hz = 40) {
 			},
 		});
 	}, 1000 / hz);
+	// Stop sending when the run stops, even if the item never calls stop().
+	const onStop = () => clearInterval(timer);
+	stopper.signal.addEventListener("abort", onStop, { once: true });
 
 	return {
 		stats,
 		/** Stops sending and waits (up to 2 s) for outstanding callbacks. */
 		stop: async () => {
 			clearInterval(timer);
+			stopper.signal.removeEventListener("abort", onStop);
 			const deadline = performance.now() + 2000;
 			while (stats.completed < stats.sent && performance.now() < deadline) {
 				await delay(10);
@@ -1162,7 +1362,8 @@ class Recorder {
 	}
 
 	/**
-	 * Resolves with the first matching event at or after `since`.
+	 * Resolves with the first matching event at or after `since`. Rejects on
+	 * timeout, or with an AbortError when the run stops.
 	 * @param {string | string[]} names
 	 * @param {{ since?: number, timeoutMs?: number, filter?: (payload: any) => boolean }} [options]
 	 * @returns {Promise<RecordedEvent>}
@@ -1174,17 +1375,27 @@ class Recorder {
 			event.t >= since && list.includes(event.name) && filter(event.payload);
 		const found = this.events.find(matches);
 		if (found) return Promise.resolve(found);
+		const { signal } = stopper;
+		if (signal.aborted) return Promise.reject(signal.reason);
 
 		return new Promise((resolve, reject) => {
+			const cleanup = () => {
+				clearTimeout(timer);
+				this.#waiters.delete(onEvent);
+				signal.removeEventListener("abort", onAbort);
+			};
 			/** @param {RecordedEvent} event */
 			const onEvent = (event) => {
 				if (!matches(event)) return;
-				clearTimeout(timer);
-				this.#waiters.delete(onEvent);
+				cleanup();
 				resolve(event);
 			};
+			const onAbort = () => {
+				cleanup();
+				reject(signal.reason);
+			};
 			const timer = setTimeout(() => {
-				this.#waiters.delete(onEvent);
+				cleanup();
 				reject(
 					new Error(
 						`${this.#label}: no ${list.join(" or ")} event within ${formatMs(timeoutMs)}`,
@@ -1192,6 +1403,7 @@ class Recorder {
 				);
 			}, timeoutMs);
 			this.#waiters.add(onEvent);
+			signal.addEventListener("abort", onAbort, { once: true });
 		});
 	}
 }
@@ -1261,7 +1473,7 @@ async function waitPresence(expected, timeoutMs) {
 	const interval = process.platform === "win32" ? 250 : 50;
 	while (performance.now() <= deadline) {
 		if ((await isPresent()) === expected) return performance.now();
-		await delay(interval);
+		await sleep(interval);
 	}
 	const change = expected ? "appear" : "disappear";
 	throw new Error(`the port did not ${change} within ${formatMs(timeoutMs)}`);
@@ -1273,11 +1485,14 @@ async function waitPresence(expected, timeoutMs) {
 
 /**
  * Logs a check and marks the current item as failed when `ok` is false.
+ * Once the run is stopping, the interrupted item is already recorded, so
+ * whatever it still checks while unwinding is not logged.
  * @param {boolean} ok
  * @param {string} okMessage
  * @param {string} [ngMessage]
  */
 function check(ok, okMessage, ngMessage = okMessage) {
+	if (stopping) return ok;
 	if (ok) {
 		log(`[ok] ${okMessage}`);
 		return true;
@@ -1291,11 +1506,13 @@ function check(ok, okMessage, ngMessage = okMessage) {
 }
 
 /**
- * Records a measurement for the current item.
+ * Records a measurement for the current item (ignored once stopping, like
+ * `check`).
  * @param {string} label
  * @param {string} value
  */
 function metric(label, value) {
+	if (stopping) return;
 	log(`${label}: ${value}`);
 	current?.metrics.push(`${label}: ${value}`);
 }
@@ -1309,12 +1526,21 @@ function setStatus(status) {
 }
 
 /**
- * Asks a question and returns the trimmed answer.
+ * Asks a question and returns the trimmed answer. Rejects with an AbortError
+ * when the run stops.
  * @param {string} question
  */
 async function ask(question) {
 	if (!rl) throw new Error("readline is not ready");
-	return (await rl.question(question)).trim();
+	return (await rl.question(question, { signal: stopper.signal })).trim();
+}
+
+/**
+ * Waits, or rejects with an AbortError as soon as the run stops.
+ * @param {number} ms
+ */
+function sleep(ms) {
+	return delay(ms, undefined, { signal: stopper.signal });
 }
 
 /**
@@ -1355,22 +1581,28 @@ function printSummary() {
 	for (const [key, value] of Object.entries(env)) {
 		console.log(`- ${key}: ${value}`);
 	}
-	console.log("\n| # | Item | Result | Measurements | Notes |");
-	console.log("|---|---|---|---|---|");
+	console.log(
+		"\n| # | Item | Result | Measurements | Detected by (close error cause) | Notes |",
+	);
+	console.log("|---|---|---|---|---|---|");
 	for (const result of results) {
 		const cells = [
 			String(result.id),
 			result.title,
 			result.status,
 			result.metrics.join("<br>"),
+			result.detection.join("<br>"),
 			result.notes.join("<br>"),
-		].map((cell) => cell.replaceAll("|", "\\|"));
+		].map((cell) => cell.replaceAll("|", "\\|").replaceAll("\n", " "));
 		console.log(`| ${cells.join(" | ")} |`);
 	}
 	const failed = results.filter((result) => result.status === "FAIL").length;
 	console.log(
 		`\nOverall: ${failed === 0 ? "PASS" : `FAIL (${failed} item(s))`}`,
 	);
+	// Anything logged later (a late event, for example) would end up below
+	// the table that is pasted into the record.
+	summaryPrinted = true;
 }
 
 /**
@@ -1411,6 +1643,41 @@ function collectEnvironment() {
 		Widget: "-",
 		Fixture: "-",
 	};
+}
+
+/**
+ * Returns true when a file in src/ is newer than every file in dist/, which
+ * means the run would check an old build. Returns false when either folder
+ * is missing, for example when the script runs outside this repository.
+ */
+function isBuildStale() {
+	const root = fileURLToPath(new URL("..", import.meta.url));
+	const src = newestMtime(join(root, "src"));
+	const dist = newestMtime(join(root, "dist"));
+	return src !== null && dist !== null && src > dist;
+}
+
+/**
+ * Returns the newest modification time of the files under a folder, or null
+ * when the folder does not exist or has no files.
+ * @param {string} dir
+ * @returns {number | null}
+ */
+function newestMtime(dir) {
+	let entries;
+	try {
+		entries = readdirSync(dir, { recursive: true, withFileTypes: true });
+	} catch {
+		return null;
+	}
+	/** @type {number | null} */
+	let newest = null;
+	for (const entry of entries) {
+		if (!entry.isFile()) continue;
+		const { mtimeMs } = statSync(join(entry.parentPath, entry.name));
+		if (newest === null || mtimeMs > newest) newest = mtimeMs;
+	}
+	return newest;
 }
 
 /**
@@ -1485,6 +1752,7 @@ function analyzeMemory(samples, hasGc) {
  * @param {string} message
  */
 function log(message) {
+	if (summaryPrinted) return;
 	const seconds = ((performance.now() - scriptStartedAt) / 1000).toFixed(3);
 	console.log(`[${seconds.padStart(9)}s] ${message}`);
 }
@@ -1542,6 +1810,25 @@ function describeEvent(name, payload) {
 		default:
 			return errorText(payload);
 	}
+}
+
+/**
+ * Describes how a lost port was detected, from the `cause` of the error in a
+ * `close` event: the write watchdog (`writeTimeoutMs`, cause TimeoutError)
+ * or an error from the port (a failed write, cause EIO / ENXIO and so on).
+ * @param {any} payload `close` event payload.
+ */
+function describeDetection(payload) {
+	const cause = payload?.error?.cause;
+	if (!cause || typeof cause !== "object") {
+		return `unknown (cause: ${String(cause)})`;
+	}
+	const via =
+		cause.name === "TimeoutError"
+			? "write timeout (writeTimeoutMs)"
+			: "port error";
+	const code = "code" in cause ? String(cause.code) : "-";
+	return `${via}: name=${cause.name ?? "-"} code=${code} message="${cause.message ?? ""}"`;
 }
 
 /**
