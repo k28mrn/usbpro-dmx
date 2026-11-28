@@ -431,6 +431,11 @@ export class Connection {
 		return this.#lostError;
 	}
 
+	/** `true` while a write is in flight or waiting to start. */
+	get writing(): boolean {
+		return this.#inFlight !== null || this.#pending !== null;
+	}
+
 	/**
 	 * Accepts a frame for writing, merging it with a pending frame.
 	 * @param frame - Normalized frame; it must not be modified afterwards.

@@ -84,8 +84,11 @@ interface Probation {
 	attempt: number;
 	/** Backoff settings of the reconnection. */
 	options: ResolvedReconnectOptions;
-	/** Declares the connection stable after `maxDelayMs` without a loss. */
-	timer: NodeJS.Timeout;
+	/**
+	 * Declares the connection stable after `maxDelayMs` without a loss,
+	 * unless a write is in progress then. `null` once it has run out.
+	 */
+	timer: NodeJS.Timeout | null;
 }
 
 /** Kind of the newest lifecycle operation queued by a public method. */
@@ -219,8 +222,8 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	#rc: ReconnectState | null = null;
 	/**
 	 * Reconnection whose connection is not stable yet: no write has succeeded
-	 * on it and it has been open for less than `maxDelayMs`. Non-null only in
-	 * the open state.
+	 * on it, and it has been open for less than `maxDelayMs` or its write was
+	 * still in progress then. Non-null only in the open state.
 	 */
 	#probation: Probation | null = null;
 	/**
@@ -610,9 +613,13 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 				willReconnect: false,
 				error,
 			});
-			// The last attempt failed. A close() or changeOptions() in a close
-			// listener ended the reconnection explicitly, so it is not reported.
-			if (reconnect && epoch === this.#epoch) {
+			// The last attempt failed. An open(), close() or changeOptions() in
+			// a close listener took over, so giving up is not reported.
+			if (
+				reconnect &&
+				epoch === this.#epoch &&
+				this.#state === PortState.closed
+			) {
 				this.#emitSafe("error", reconnectFailedError(attempt, error));
 			}
 			return;
@@ -721,22 +728,34 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 
 	/**
 	 * Keeps the backoff of a reconnection until its connection is stable.
+	 *
+	 * The connection becomes stable after its first successful write, or
+	 * after `maxDelayMs` without a loss. When `maxDelayMs` runs out while a
+	 * write is in progress, that write decides instead: its success makes the
+	 * connection stable (`#onConnWritten`), its loss continues the
+	 * reconnection (`#onConnLost`). Otherwise a write that hangs longer than
+	 * `maxDelayMs` would make the connection stable before the watchdog
+	 * reports the loss, and the backoff would start over every time.
 	 * @param conn - Connection opened by the reconnection.
 	 * @param rc - Reconnection that opened it.
 	 */
 	#startProbation(conn: Connection, rc: ReconnectState): void {
 		this.#endProbation();
-		const timer = setTimeout(() => {
-			if (this.#probation?.timer === timer) this.#probation = null;
-		}, rc.options.maxDelayMs);
-		// Bookkeeping alone must not keep the process running.
-		timer.unref();
-		this.#probation = {
+		const probation: Probation = {
 			conn,
 			attempt: rc.attempt,
 			options: rc.options,
-			timer,
+			timer: null,
 		};
+		const timer = setTimeout(() => {
+			if (this.#probation !== probation) return;
+			probation.timer = null;
+			if (!conn.writing) this.#probation = null;
+		}, rc.options.maxDelayMs);
+		// Bookkeeping alone must not keep the process running.
+		timer.unref();
+		probation.timer = timer;
+		this.#probation = probation;
 	}
 
 	/** Forgets the reconnection whose connection was not stable yet. */
@@ -744,7 +763,7 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 		const probation = this.#probation;
 		if (!probation) return;
 		this.#probation = null;
-		clearTimeout(probation.timer);
+		if (probation.timer) clearTimeout(probation.timer);
 	}
 
 	/**

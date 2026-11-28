@@ -32,8 +32,11 @@ First release.
 - Opt-in automatic reconnection (`reconnect`) with exponential backoff
   (500 ms to 5000 ms by default) that restores the latest frame. The attempt
   count and the delay start over only once the reopened port is stable (a
-  successful write, or `maxDelayMs` without a loss); a port lost before that
-  counts as a failed attempt.
+  successful write, or `maxDelayMs` without a loss; a write still in progress
+  then decides); a port lost before that counts as a failed attempt. Giving
+  up is reported with an `error` event (`ERR_RECONNECT_FAILED`), unless a
+  `close` listener has already called `open()`, `close()` or
+  `changeOptions()`.
 - Blackout on close: `close({ blackout: true })` and the `blackoutOnClose`
   option. A blackout asked for by any close request (including the close
   inside `changeOptions()`) before the all-zero frame is decided on is

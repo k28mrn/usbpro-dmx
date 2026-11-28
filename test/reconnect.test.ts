@@ -470,6 +470,115 @@ describe("automatic reconnection", () => {
 		expect(log.errors).toEqual([]);
 	});
 
+	it("R18: a write in progress when maxDelayMs runs out decides the stability", async () => {
+		// maxDelayMs (20) is shorter than writeTimeoutMs (40): without waiting
+		// for the hung restore write, every reopened port would become stable
+		// before its loss and the backoff would start over each time.
+		const created = await openWithFrame({
+			writeTimeoutMs: 40,
+			reconnect: { initialDelayMs: 5, maxDelayMs: 20, maxAttempts: 3 },
+		});
+		const { dmx, log } = created;
+		control.hangWrite = true;
+		const sent = send(dmx, frame(2));
+		await tick(1000);
+		expect(sent.calls[0]?.error).toMatchObject({
+			code: ErrorCode.disconnected,
+		});
+		expect(
+			log.of("reconnecting").map(({ attempt, delayMs }) => [attempt, delayMs]),
+		).toEqual([
+			[1, 5],
+			[2, 10],
+			[3, 20],
+		]);
+		expect(log.of("close").map((event) => event.willReconnect)).toEqual([
+			true,
+			true,
+			true,
+			false,
+		]);
+		expect(log.errors).toHaveLength(1);
+		expect(log.errors[0]).toMatchObject({
+			code: ErrorCode.reconnectFailed,
+			cause: {
+				code: ErrorCode.disconnected,
+				cause: { name: "TimeoutError" },
+			},
+		});
+		expect(dmx.state).toBe(PortState.closed);
+		expect(vi.getTimerCount()).toBe(0);
+		expect(openPorts()).toEqual([]);
+	});
+
+	it("R18: a slow write keeps the port unstable until it succeeds", async () => {
+		const created = await openWithFrame({
+			reconnect: { initialDelayMs: 5, maxDelayMs: 20 },
+		});
+		const { dmx, log } = created;
+		const lose = (): void => {
+			control.serialPorts.at(-1)?.emit("error", new Error("EIO"));
+		};
+		const attempts = (): number[][] =>
+			log.of("reconnecting").map(({ attempt, delayMs }) => [attempt, delayMs]);
+		// Every restore write takes longer than maxDelayMs.
+		control.writeDelayMs = 50;
+		lose();
+		await tick(5);
+		expect(log.of("open")).toHaveLength(2);
+		// maxDelayMs has passed, but the restore write is still in progress:
+		// a loss now continues the reconnection.
+		await tick(25);
+		lose();
+		expect(attempts()).toEqual([
+			[1, 5],
+			[2, 10],
+		]);
+		await tick(10);
+		expect(log.of("open")).toHaveLength(3);
+		// The restore write succeeds after maxDelayMs: stable, so the next loss
+		// starts over at attempt 1.
+		await tick(50);
+		expect(framesOf(2)).toEqual([frame(1)]);
+		control.writeDelayMs = 0;
+		lose();
+		expect(attempts().at(-1)).toEqual([1, 5]);
+		await tick(5);
+		expect(dmx.state).toBe(PortState.open);
+		expect(log.errors).toEqual([]);
+	});
+
+	it.each(["open", "changeOptions"] as const)(
+		"R19: a close listener that calls %s() after the last failed attempt suppresses the error",
+		async (method) => {
+			const created = await openWithFrame({
+				reconnect: { initialDelayMs: 50, maxAttempts: 1 },
+			});
+			const { dmx, log } = created;
+			// Reopening works, but the restore write fails.
+			await unplug(created, false);
+			dmx.on("close", ({ disconnected, willReconnect }) => {
+				// Only the loss that gives up reconnecting.
+				if (!disconnected || willReconnect) return;
+				control.failWrite = null;
+				if (method === "open") void dmx.open();
+				else void dmx.changeOptions({});
+			});
+			await tick(1000);
+			expect(log.names).toEqual([
+				"open",
+				"close",
+				"reconnecting",
+				"open",
+				"close",
+				"open",
+			]);
+			expect(log.errors).toEqual([]);
+			expect(log.of("open").at(-1)).toEqual({ reconnected: false });
+			expect(dmx.state).toBe(PortState.open);
+		},
+	);
+
 	it("does not schedule an attempt when a close listener closes", async () => {
 		const created = await openWithFrame({ reconnect: true });
 		const { dmx, log } = created;

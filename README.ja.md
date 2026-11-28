@@ -373,12 +373,12 @@ dmx.on("error", (error) => console.error(error));
 - 再試行するのは、一度開いた接続を予期せず失ったときだけです。open の失敗は再試行しないので、パスの間違いはすぐに分かります。
 - 5 秒以内に開き終えなかった試行は、失敗した試行として数えます。
 - 同じパスを 500、1000、2000、4000、5000、5000、…ms の間隔で開き直します（`min(maxDelayMs, initialDelayMs * factor ** (attempt - 1))`）。
-- 試行回数と間隔が最初に戻るのは、開き直したポートが安定してからです。安定とは、そのポートで書き込み（復元したフレーム、新しいフレーム、keep-alive のいずれか）が成功するか、失わずに `maxDelayMs` だけ開いたままになることです。その前に失うと失敗した試行として数え、次の間隔も延びていきます。開けても書き込めないポートを、`initialDelayMs` 間隔で延々と開き直し続けることはありません。
+- 試行回数と間隔が最初に戻るのは、開き直したポートが安定してからです。安定とは、そのポートで書き込み（復元したフレーム、新しいフレーム、keep-alive のいずれか）が成功するか、失わずに `maxDelayMs` だけ開いたままになることです。`maxDelayMs` が過ぎた時点で書き込みの途中なら、その書き込みの結果で決めます。成功すれば安定、喪失（`writeTimeoutMs` によるものを含む）に終われば安定していません。安定する前に失うと失敗した試行として数え、次の間隔も延びていきます。開けても書き込めないポートを、`initialDelayMs` 間隔で延々と開き直し続けることはありません。
 - イベントは `close { disconnected: true, willReconnect: true }`、`reconnecting { attempt: 1, delayMs: 500 }`、`reconnecting { attempt: 2, ... }`、…、最後に `open { reconnected: true }` の順に出ます。
 - 再接続すると、最新のフレームを自動で書き込みます。切断した時点のフレームか、再接続中に送った最も新しいフレームです。
 - 再接続中の `send()` の callback は `ERR_NOT_OPEN` になりますが、フレームは復元用に保持します。
 - 再接続中に呼んだ `open()` は、次の試行が成功したときに resolve します。
-- `maxAttempts` 回続けて失敗すると、`error` イベント（`ERR_RECONNECT_FAILED`、最後のエラーが `cause`）を出し、状態は `closed` になります。最後の失敗が「開き直したポートを安定する前に失った」場合は、その喪失の `close` イベントが `willReconnect: false` になり、続いて `error` イベントが出ます。
+- `maxAttempts` 回続けて失敗すると、`error` イベント（`ERR_RECONNECT_FAILED`、最後のエラーが `cause`）を出し、状態は `closed` になります。最後の失敗が「開き直したポートを安定する前に失った」場合は、その喪失の `close` イベントが `willReconnect: false` になり、続いて `error` イベントが出ます。この `close` イベントのリスナーの中で `open()`・`close()`・`changeOptions()` のどれかを呼ぶと、利用者が引き継いだものとして `error` イベントは出しません。
 - 再接続が終わるまで、ポートを失った時点の `reconnect` の設定を使います。
 - `close()` と `changeOptions()` は再接続を止めます。`close` イベントのリスナーの中で `close()` を呼ぶと、最初の試行は予約されません。
 

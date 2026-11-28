@@ -10,7 +10,7 @@
 | keep-alive | 既定 ON、1000ms | 静止シーンで write が出ず抜線に気づけないため。負荷は 518 B/s |
 | 自動再接続 | 既定 OFF | 参照を捨てたインスタンスが裏で再試行し、新インスタンスとポートを奪い合う事故を防ぐ |
 | 再接続方法 | 同一パスへの open 再試行。500ms → ×2 → 上限 5000ms、回数無制限 | 列挙ポーリングは macOS で `tty.*` / `cu.*` 不一致の恐れ |
-| 再接続のバックオフのリセット | 開き直した接続が安定してから（書き込み 1 回成功、または喪失なしで `maxDelayMs` 経過の早い方）。安定前の喪失は失敗した試行として数える | open は通るが書き込みが毎回失敗する状態で、`initialDelayMs` 間隔の再試行が無限に続くのを防ぐ（ユーザー選択） |
+| 再接続のバックオフのリセット | 開き直した接続が安定してから（書き込み 1 回成功、または喪失なしで `maxDelayMs` 経過の早い方。`maxDelayMs` の時点で書き込み中なら、その書き込みの結果で決める）。安定前の喪失は失敗した試行として数える | open は通るが書き込みが毎回失敗する状態で、`initialDelayMs` 間隔の再試行が無限に続くのを防ぐ（ユーザー選択） |
 | minIntervalMs | 既定 0 | 書き込み中の合流だけで Node 側キューは 1 フレームに収まる |
 | 追い越されたフレームの callback | 後続 write の結果で確定。`SendStatus` は 3 値のまま | artnet-dmx と callback 型を共用するため |
 | callback | 常に非同期（queueMicrotask） | 再入による状態破壊を防ぐ |
@@ -155,7 +155,7 @@ export declare class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 | opening | open 成功 | open | `open {reconnected:false}`、保持フレームを書く |
 | opening | open 失敗 | closed | メソッド契約どおり。保持中 callback は error `ERR_OPEN_FAILED` |
 | open | ポート喪失（write 失敗 / port の close・error） | 再接続有効→reconnecting、無効→closed | `close {disconnected:true, willReconnect, error}`、続けて `reconnecting {attempt:1}` |
-| open（再接続直後で未安定） | ポート喪失 | 残りあり→reconnecting、上限到達→closed | 残りあり: `close {disconnected:true, willReconnect:true}`、続けて `reconnecting {attempt:n+1}`（前回の続き）。上限到達: `close {disconnected:true, willReconnect:false}`、続けて `error`（`ERR_RECONNECT_FAILED`） |
+| open（再接続直後で未安定） | ポート喪失 | 残りあり→reconnecting、上限到達→closed | 残りあり: `close {disconnected:true, willReconnect:true}`、続けて `reconnecting {attempt:n+1}`（前回の続き）。上限到達: `close {disconnected:true, willReconnect:false}`、続けて `error`（`ERR_RECONNECT_FAILED`。`close` リスナーが `open()` / `close()` / `changeOptions()` を呼んだら出さない） |
 | reconnecting | 試行成功 | open | `open {reconnected:true}`、最新フレームを自動で書く。安定するまで試行回数とバックオフを保持 |
 | reconnecting | 試行失敗（残りあり） | reconnecting | `reconnecting {attempt:n+1, delayMs, error}` |
 | reconnecting | 試行失敗（上限到達） | closed | `error`（`ERR_RECONNECT_FAILED`、cause 付き） |
@@ -398,7 +398,8 @@ startDeadline(ms, onExpire, { unref?, progress? }): { cancel() }
 	if (attempt >= maxAttempts) {                          // 最後の試行が失敗した
 		this.#state = "closed"; this.#route = "reject"; this.#held = null;
 		this.#emitSafe("close", { disconnected: true, willReconnect: false, error });
-		if (リスナー内で close() / changeOptions() されていない) this.#emitSafe("error", reconnectFailed(attempt, error));
+		if (epoch === this.#epoch && this.#state === "closed") // リスナー内で open() / close() / changeOptions() されていない
+			this.#emitSafe("error", reconnectFailed(attempt, error));
 		return;
 	}
 	this.#rc = { attempt, timer: null, waiters: [], options: probation?.options ?? reconnect };
@@ -434,10 +435,12 @@ async #reconnectAttempt(epoch) {
 ```
 - 復元フレーム: 切断時点の最新。再接続中に send されたらその最新
 - 安定判定（`#probation`）: 再接続で開いた接続は、書き込み（復元フレーム・新しいフレーム・keep-alive のどれでも）が 1 回成功するか、喪失せずに `maxDelayMs` だけ open のまま経過するまで「未安定」
+  - 時間による安定は、書き込みが未完了の間は成立させない。`maxDelayMs` のタイマーの発火時に書き込み中（`conn.writing`: 書き込み中か保留あり）なら、`#probation` を残したままタイマーだけ消し、その書き込みの結果で決める（成功→`onFirstWrite` で安定、喪失→`#onConnLost` で未安定の喪失）
+  - 理由: `maxDelayMs` ≤ `writeTimeoutMs` だと、返らない書き込みでは監視タイマーより先に安定と判定され、喪失のたびに attempt 1・`initialDelayMs` に戻って断念しなくなる（レビュー指摘）
   - 未安定の間は試行回数（`attempt`）と喪失時点の設定を保持する。安定したら破棄し、次の喪失は attempt 1・`initialDelayMs` から
   - 未安定で喪失したら、前回の試行回数の続きからバックオフを延ばし、`maxAttempts` にも数える
   - `open {reconnected:true}` と `close {disconnected:true}` は毎回出す。再接続を待つ `open()` は open 成功時点で resolve
-  - 上限到達時の `close` は `willReconnect: false`（もう試行しないため）。`close` リスナー内で `close()` / `changeOptions()` されたら、利用者が明示的に止めたので `error` は出さない
+  - 上限到達時の `close` は `willReconnect: false`（もう試行しないため）。`close` リスナー内で `open()` / `close()` / `changeOptions()` されたら、利用者が引き継いだので `error` は出さない（条件は epoch が変わっていないことと、state が closed のままであること。`open()` は epoch を変えないので state で判定する）
   - 判定用タイマーは `unref()`。`close()` / `changeOptions()` で同期的に解除する（I4）
   - Connection は 4 番目の引数 `onFirstWrite` で最初の書き込み成功を同期で通知する
 - README 注意: Linux の `/dev/ttyUSBn` は再割当され得るので `/dev/serial/by-id/…` 推奨。再接続有効インスタンスは使い終わったら必ず `close()`
@@ -705,6 +708,8 @@ class SerialPort extends actual.SerialPortMock {
 - R17 再接続を待っている `open()` は `changeOptions()` で `ERR_CANCELED` になる
 - R14 `initialDelayMs: 50, maxAttempts: 3` で open は成功するが書き込みが失敗し続けると、遅延が 50 / 100 / 200 と延び、3 回で `ERR_RECONNECT_FAILED`（最後の `close` は `willReconnect:false`）、タイマー・ポートが残らない。最後の `close` のリスナーで `close()` すると `error` は出ない
 - R15 未安定（`maxDelayMs` 未満）の喪失は試行回数を引き継ぐ。`maxDelayMs` 経過または書き込み成功で安定し、次の喪失は attempt 1
+- R18 `writeTimeoutMs: 40`、`reconnect: { initialDelayMs: 5, maxDelayMs: 20, maxAttempts: 3 }` で書き込みが返らないと、遅延が 5 / 10 / 20 と延び、3 回で `ERR_RECONNECT_FAILED`（cause の cause は TimeoutError）。`maxDelayMs` より遅い書き込み（`writeDelayMs: 50`）は、完了前の喪失なら試行回数を引き継ぎ、成功すれば安定して次の喪失は attempt 1
+- R19 上限到達の `close` リスナーで `open()` / `changeOptions()` を呼ぶと `error` は出ず、open に戻る（`close()` は R14）
 
 ### 時間上限とイベントループの停止（実タイマー、`test/event-loop.test.ts`）
 fake timers には I/O のフェーズがないので再現できない。`vi.useRealTimers()` と `control.realIo` で、上限 150ms、停止 400ms（`Atomics.wait`）にして実際のイベントループで確かめる。ループを止めるのは、I/O の要求が出ていて結果がまだ届いていない間（その操作の上限のタイマーは動いている）。
