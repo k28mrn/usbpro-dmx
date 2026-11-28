@@ -475,7 +475,7 @@ usbpro-dmx/
 		".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
 		"./package.json": "./package.json"
 	},
-	"files": ["dist", "src"],
+	"files": ["dist", "src", "CHANGELOG.md"],
 	"sideEffects": false,
 	"engines": { "node": ">=22" },
 	"publishConfig": { "access": "public" },
@@ -506,7 +506,7 @@ usbpro-dmx/
 }
 ```
 - `publishConfig.provenance` は入れない（初回の手動 publish が失敗するため。CI では Trusted Publishing が自動付与）
-- `prepare` は置かない。`src` 同梱は sourceMap / declarationMap の参照先
+- `prepare` は置かない。`src` 同梱は sourceMap / declarationMap の参照先。`CHANGELOG.md` は npm が自動では同梱しないので `files` に明記する
 - README.md 内の README.ja.md へのリンクは GitHub の絶対 URL にする（npmjs.com 上でも辿れるように）
 - Biome: `npx biome init` で生成し、タブ・80 桁・ダブルクォート・末尾カンマ all・recommended、`useImportType` / `useExportType` / `useNodejsImportProtocol` を error、`dist` 除外
 

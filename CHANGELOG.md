@@ -26,19 +26,37 @@ First release.
   `minIntervalMs` option for a minimum interval between writes.
 - Keep-alive (`keepAliveMs`, default 1000 ms) that rewrites the last frame so
   that unplugging is detected even in a static scene.
+- Write watchdog (`writeTimeoutMs`, default 2000 ms): a write that neither
+  completes nor fails in time is treated as a loss of the port. The `cause`
+  of its `ERR_DISCONNECTED` error is an `Error` named `TimeoutError`.
 - Opt-in automatic reconnection (`reconnect`) with exponential backoff
-  (500 ms to 5000 ms by default) that restores the latest frame.
+  (500 ms to 5000 ms by default) that restores the latest frame. The attempt
+  count and the delay start over only once the reopened port is stable (a
+  successful write, or `maxDelayMs` without a loss); a port lost before that
+  counts as a failed attempt.
 - Blackout on close: `close({ blackout: true })` and the `blackoutOnClose`
-  option.
+  option. A blackout asked for by any close request (including the close
+  inside `changeOptions()`) before the all-zero frame is decided on is
+  honored, so `close(); close({ blackout: true })` blacks out.
 - Promise-based `open()`, `close()` and `changeOptions()`. `close()` and
   `changeOptions()` never reject. All three are bound to the instance.
+- Time limits: an OS open that takes longer than 5 seconds fails with
+  `ERR_OPEN_FAILED` (a port that opens later is closed again), flushing in
+  `close()` is limited by `timeoutMs` (default 1000 ms) and reported as
+  `ERR_CLOSE_TIMEOUT`, and an OS close that takes longer than 2 seconds is
+  reported as `ERR_CLOSE_FAILED`. A close failure shared by several calls is
+  emitted with the `error` event only once.
 - Typed events (`open`, `close`, `reconnecting`, `error`) through
   `EventEmitter<UsbProDMXEvents>`. Unplugging is reported by `close`, not by
   `error`.
 - `state`, `isOpen` and `path` getters, and `UsbProDMX.list()` to list
   serial ports.
-- `UsbProDMXError` with machine-readable `ErrorCode` values, and the
-  `PortState`, `DEFAULT_BAUD_RATE`, `MAX_CHANNELS` and `MIN_CHANNELS` exports.
+- `UsbProDMXError` with machine-readable `ErrorCode` values (including
+  `ERR_CLOSE_TIMEOUT`), and the `PortState`, `DEFAULT_BAUD_RATE`,
+  `MAX_CHANNELS` and `MIN_CHANNELS` exports.
+- `send()` never throws: invalid input, including a throwing getter or a
+  `Uint8Array` with a misleading `length`, is reported to the callback as
+  `ERR_INVALID_DATA`.
 - Synchronous validation of options (`TypeError` / `RangeError`).
 - Support for serialport 12 and 13 as a peer dependency, and Node.js 22 or
   later.
