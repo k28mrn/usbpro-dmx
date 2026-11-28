@@ -105,7 +105,9 @@ describe("blackout", () => {
 			expect(calls).toHaveLength(1);
 			expect(calls[0]).toBeInstanceOf(UsbProDMXError);
 			expect(calls[0]).toMatchObject({ code: ErrorCode.closeTimeout });
-			expect(calls[0]?.message).toContain("200 ms");
+			expect(calls[0]?.message).toBe(
+				"Flushing did not finish within 200 ms; the port was closed anyway.",
+			);
 			expect(calls[0]?.cause).toBeUndefined();
 			expect(a.calls[0]?.error).toMatchObject({ code: ErrorCode.canceled });
 			expect(b.calls[0]?.error).toMatchObject({ code: ErrorCode.canceled });

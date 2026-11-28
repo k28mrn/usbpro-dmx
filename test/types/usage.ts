@@ -48,15 +48,31 @@ const options: OptionsProps = {
 	path: "/dev/tty.usbserial-0000",
 	reconnect: { initialDelayMs: 100, maxAttempts: Infinity },
 	keepAliveMs: 0,
+	writeTimeoutMs: 2000,
 };
 
 // @ts-expect-error reconnect must be a boolean or an object.
 const badReconnect: OptionsProps = { reconnect: "yes" };
 
+// @ts-expect-error writeTimeoutMs must be a number.
+const badWriteTimeout: OptionsProps = { writeTimeoutMs: "2000" };
+
 const closeOptions: CloseOptions = { blackout: true, timeoutMs: 500 };
 const closeCallback: CloseCallback = (error) => {
 	const message: string | undefined = error?.message;
 	void message;
+};
+
+// A close whose flushing exceeded timeoutMs reports ERR_CLOSE_TIMEOUT.
+const closeTimeoutCode: "ERR_CLOSE_TIMEOUT" = ErrorCode.closeTimeout;
+const onCloseTimeout: CloseCallback = (error) => {
+	if (
+		error instanceof UsbProDMXError &&
+		error.code === ErrorCode.closeTimeout
+	) {
+		const cause: unknown = error.cause;
+		void cause;
+	}
 };
 
 // Enum values are string literals.
@@ -164,8 +180,11 @@ void [
 	withoutData,
 	options,
 	badReconnect,
+	badWriteTimeout,
 	closeOptions,
 	closeCallback,
+	closeTimeoutCode,
+	onCloseTimeout,
 	status,
 	state,
 	code,

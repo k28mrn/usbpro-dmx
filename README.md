@@ -175,7 +175,7 @@ Sends a frame. `data[0]` is channel 1. The callback is called exactly once, alwa
 Opens the port. Resolves when the port is open. On failure it rejects with a `UsbProDMXError` and does not emit `error` (with one exception, below):
 
 - `ERR_NO_PATH`: `path` is empty.
-- `ERR_OPEN_FAILED`: the serial port could not be opened, or the operating system did not finish opening it within 5 seconds (the `cause` is then an `Error` whose `name` is `"TimeoutError"`). A port that opens after that limit is closed again right away.
+- `ERR_OPEN_FAILED`: the serial port could not be opened, or the operating system did not finish opening it within 5 seconds (the `cause` is then an `Error` whose `name` is `"TimeoutError"`). A port that opens after that limit is closed again right away. It holds the lock until then, so an `open()` right after the limit can fail once because the port is locked (`Cannot lock port`); try again a moment later.
 - `ERR_CANCELED`: `close()` or `changeOptions()` was called before the open finished. This wins even if the open would have failed.
 - `ERR_RECONNECT_FAILED`: it was waiting for a reconnection that gave up.
 
@@ -266,7 +266,7 @@ Every error is a `UsbProDMXError` with a `code` (see `ErrorCode`) and, where use
 | `ERR_CANCELED` | `canceled` | `open()` and held `send()` callbacks interrupted by `close()` or `changeOptions()`; frames not written before the `close()` timeout |
 | `ERR_RECONNECT_FAILED` | `reconnectFailed` | `error` event after `maxAttempts` failed reconnect attempts, and `open()` calls that were waiting for the reconnection |
 | `ERR_CLOSE_FAILED` | `closeFailed` | `close()` callback, or the `error` event when no callback is given (also when the OS close takes longer than 2 seconds) |
-| `ERR_CLOSE_TIMEOUT` | `closeTimeout` | `close()` callback, or the `error` event when no callback is given (also for the close inside `changeOptions()`): writing, blackout and draining exceeded `timeoutMs`, and the port was closed anyway |
+| `ERR_CLOSE_TIMEOUT` | `closeTimeout` | `close()` callback, or the `error` event when no callback is given (also for the close inside `changeOptions()`): flushing (writing, blackout and draining) did not finish within `timeoutMs`, and the port was closed anyway. It does not tell how far flushing got: the frames may have been written with only the drain late |
 
 ```js
 import { ErrorCode, SendStatus, UsbProDMXError } from "usbpro-dmx";
@@ -399,7 +399,7 @@ await dmx.close({ blackout: true });
 - Order: frames already accepted, then an all-zero frame, then draining, then closing. Everything before closing is limited by `timeoutMs` (default 1000 ms). When the limit is exceeded, the port is closed anyway, possibly without the blackout, and the close reports `ERR_CLOSE_TIMEOUT`.
 - The all-zero frame has as many channels as the last frame (512 if nothing was sent). It is skipped when the last frame is already all zero.
 - A blackout is written only when the port is open, not while opening or reconnecting.
-- `blackoutOnClose: true` makes it the default for `close()`. `close({ blackout: false })` overrides it. `changeOptions()` follows the previous `blackoutOnClose`.
+- `blackoutOnClose: true` makes it the default for `close()`. `close({ blackout: false })` overrides it for that call only: requests are combined with OR (next bullet), so a plain `close()` or a `changeOptions()` that follows before the decision still blacks out with the default `true`. `changeOptions()` follows the previous `blackoutOnClose`.
 - A blackout asked for by a later call is adopted too: if any close request (including the close inside `changeOptions()`) asks for a blackout before the port decides whether to write the all-zero frame, it is written. So `close(); close({ blackout: true })`, `changeOptions(); close({ blackout: true })` and `close(); open(); close({ blackout: true })` all black out. The decision is made right after the accepted frames have been written; requests that arrive later are not adopted.
 - A `send()` right before `close()` is not lost: `close()` writes the frames already accepted first.
 

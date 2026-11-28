@@ -243,6 +243,7 @@ async #runClose(blackout, timeoutMs, finish): Promise<Error | null> {
   - `OPEN_TIMEOUT_MS`（5000）以内に open の callback が返らなければ `name: "TimeoutError"`、message `Open did not complete within 5000 ms` の Error で reject（呼び出し側で `ERR_OPEN_FAILED` の cause になる）。再接続の試行でも同じで、失敗した試行として数える
   - 上限の判定は `startDeadline`（§A3「時間上限の判定」）。上限は第 3 引数で差し替えられる（テスト専用。`UsbProDMX` は常に既定値で呼ぶ）
   - 上限後に遅れて open が成功したら、そのポートを `closePort` で静かに閉じてリークさせない（失敗なら何もしない）
+    - 閉じ終えるまでの短い間はそのポートがロックを持つので、上限の直後の `open()` が 1 回「locked」で失敗することがある（README の open の上限の説明に明記）
   - これにより、開いている途中の `close()`（キューで `#runOpen` の後ろに並ぶ）も最長で上限時間までに完了する
 - `#emitSafe`: リスナー例外を `queueMicrotask(() => { throw e; })` で外へ逃がし内部チェーンを壊さない
 - コンストラクタの自動 open: `this.open().catch(err => { if (err.code !== "ERR_CANCELED") queueMicrotask(() => this.emit("error", err)); })`
@@ -349,6 +350,7 @@ async #flush() {                                      // shutdown は options.bl
 }
 ```
 - フラッシュ・blackout・drain 全体に `timeoutMs`（既定 1000）。超えたら強制クローズし、`ERR_CLOSE_TIMEOUT` を返す
+  - message は `Flushing did not finish within <n> ms; the port was closed anyway.`。フレームは書けていて drain だけが遅れた場合もあるので、「書けなかった」とは言わない中立の文言にする
   - 判定は `startDeadline` に `progress`（成功した書き込みの数）を渡して行う。ループが止まっていた間に書き込みが完了していた（判定のための I/O のポーリングで進んだ）なら、残りの手順（次の書き込み・drain）に `timeoutMs` をかけ直す。drain は書き込みの完了を待ってから始まる別の I/O なので、ポーリング 1 回分の猶予では間に合わない
   - 保留中の send callback は `ERR_CANCELED`。close の Promise は resolve し、エラーは close の callback（なければ `error` イベント）へ。changeOptions の内部 close では `error` イベント
   - close 失敗（`ERR_CLOSE_FAILED`）とタイムアウトが重なったら先に起きた方を通知し、もう一方を `cause` に入れる。タイムアウトは必ず OS close より先に起きるので、実際には `ERR_CLOSE_TIMEOUT`（cause: `ERR_CLOSE_FAILED`）になる
@@ -452,6 +454,7 @@ async #reconnectAttempt(epoch) {
 - 複数の close 要求の blackout は OR。判断の時点は `Connection.shutdown` が「受け付け済みのフレームを書き切り、全 0 フレームを積むか判断する時点」。それまでに届いた要求（close()・changeOptions の内部 close）のどれかが blackout なら書く。判断後の要求は採用しない
   - 要求は接続に紐づける: close() / changeOptions() は呼び出し時に、open 中の `#conn` か shutdown 中の `#closingConn` へ `requestBlackout()`。close() は以降の open をすべて取り消すので、ある close 要求が閉じ得る接続は呼び出し時点のその接続だけ
   - 例: `close(); close({blackout:true})`、`changeOptions(); close({blackout:true})`、`close(); open(); close({blackout:true})` はいずれもブラックアウトする
+  - `blackoutOnClose: true` のインスタンスで `close({blackout:false})` の後に、判断の前に引数なしの `close()` や `changeOptions()` を呼ぶと、後の呼び出しの既定値（true）で消灯する。OR の仕様どおりの挙動で、`blackout: false` が打ち消すのはその呼び出しの要求だけ（README の close とブラックアウトの節に明記）
 - 手順: 保留を書き切る → 全 0 フレーム → drain → OS close（全体 `timeoutMs` 上限）
 - 全 0 フレームの ch 数は直前と同じ（未送信なら 512）。直前が全 0 ならスキップ
 - open 状態でないとき（opening / reconnecting / closed / 喪失済み）は行わない。プロセス終了フックは持たず README に例を載せる
@@ -733,7 +736,7 @@ fake timers には I/O のフェーズがないので再現できない。`vi.us
 - C1 OS の close が 2 秒を超えたら `ERR_CLOSE_FAILED`（cause の message は `OS close did not finish within 2000 ms`）で完了し、OS close は後で終わる / C2 `dispose()` は serialport が始めた close の待ちを 1 秒で打ち切る、自分で呼んだ OS close は 2 秒で打ち切る / C3 drain が返らない（`hangDrain`）と close の `timeoutMs` で `ERR_CLOSE_TIMEOUT`、ポートは閉じる
 - B12 OS close 失敗時、callback なし `close()` 2 回・`changeOptions({autoOpen:false})` + `close()` で `error` は 1 回。callback はそれぞれエラーを受け取る
 - LS1 `UsbProDMX.list()` がモックのポートを返す
-- T1 `test/types/usage.ts`（型付きリスナー、誤引数の `@ts-expect-error`、artnet-dmx 形の 2 引数 callback、Buffer を data に）
+- T1 `test/types/usage.ts`（型付きリスナー、誤引数の `@ts-expect-error`、artnet-dmx 形の 2 引数 callback、Buffer を data に、`writeTimeoutMs` と `ErrorCode.closeTimeout` の使用例）
 - SM1 CJS require で export が揃う / SM2 ESM named import が通る / SM3 `dist/*.d.ts` に serialport の import がない
 
 ## A10. 実機確認手順書の項目（`docs/hardware-check.ja.md`、`examples/hardware-check.mjs` で自動化、抜線系は画面指示に従う）

@@ -174,7 +174,7 @@ type SendCallback = (status: SendStatus, message?: string, error?: Error) => voi
 ポートを開きます。開いたら resolve します。失敗すると `UsbProDMXError` で reject し、`error` イベントは出しません（例外は下記の 1 つだけです）。
 
 - `ERR_NO_PATH`: `path` が空。
-- `ERR_OPEN_FAILED`: シリアルポートを開けなかった。または OS が 5 秒以内に開き終えなかった（このときの `cause` は `name` が `"TimeoutError"` の `Error`）。その後に開けたポートはすぐに閉じます。
+- `ERR_OPEN_FAILED`: シリアルポートを開けなかった。または OS が 5 秒以内に開き終えなかった（このときの `cause` は `name` が `"TimeoutError"` の `Error`）。その後に開けたポートはすぐに閉じます。閉じるまでの短い間はそのポートがロックを持つので、上限の直後の `open()` が 1 回「locked」（`Cannot lock port`）で失敗することがあります。少し待ってから開き直してください。
 - `ERR_CANCELED`: open が終わる前に `close()` か `changeOptions()` が呼ばれた。その後 open が失敗した場合も、こちらになります。
 - `ERR_RECONNECT_FAILED`: 待っていた再接続が断念された。
 
@@ -265,7 +265,7 @@ process.once("SIGTERM", () => close({ blackout: true }));
 | `ERR_CANCELED` | `canceled` | `close()` や `changeOptions()` で中断された `open()` と保持中の `send()` の callback。`close()` のタイムアウトまでに書けなかったフレーム |
 | `ERR_RECONNECT_FAILED` | `reconnectFailed` | 再接続が `maxAttempts` 回失敗したときの `error` イベントと、再接続を待っていた `open()` |
 | `ERR_CLOSE_FAILED` | `closeFailed` | `close()` の callback。callback がなければ `error` イベント（OS の close が 2 秒を超えた場合も含む） |
-| `ERR_CLOSE_TIMEOUT` | `closeTimeout` | `close()` の callback。callback がなければ `error` イベント（`changeOptions()` の中の close も含む）。書き切り・ブラックアウト・drain が `timeoutMs` を超え、ポートをそのまま閉じた |
+| `ERR_CLOSE_TIMEOUT` | `closeTimeout` | `close()` の callback。callback がなければ `error` イベント（`changeOptions()` の中の close も含む）。書き切り・ブラックアウト・drain が `timeoutMs` 以内に終わらず、ポートをそのまま閉じた。どこまで進んだかは区別しない（フレームは書けていて drain だけが遅れた場合も含む） |
 
 ```js
 import { ErrorCode, SendStatus, UsbProDMXError } from "usbpro-dmx";
@@ -398,7 +398,7 @@ await dmx.close({ blackout: true });
 - 受け付け済みのフレーム → 全 0 のフレーム → drain → close の順に行います。close の前までの上限は `timeoutMs`（既定 1000ms）です。超えるとブラックアウトが済んでいなくてもポートを閉じ、close は `ERR_CLOSE_TIMEOUT` を通知します。
 - 全 0 のフレームの ch 数は、直前のフレームと同じです（まだ送っていなければ 512）。直前のフレームがすでに全 0 なら書きません。
 - ブラックアウトは open 中だけ行います。開いている途中や再接続中には行いません。
-- `blackoutOnClose: true` で `close()` の既定になります。`close({ blackout: false })` で打ち消せます。`changeOptions()` は変更前の `blackoutOnClose` に従います。
+- `blackoutOnClose: true` で `close()` の既定になります。`close({ blackout: false })` で打ち消せますが、効くのはその呼び出しだけです。要求は OR でまとめる（次の項目）ので、判断の前に引数なしの `close()` や `changeOptions()` が続くと、そちらの既定値（`true`）でブラックアウトします。`changeOptions()` は変更前の `blackoutOnClose` に従います。
 - あとから頼んだブラックアウトも採用します。全 0 のフレームを書くかどうかを決める前に、close の要求（`changeOptions()` の中の close も含む）のどれか 1 つでもブラックアウトを指定していれば書きます。`close(); close({ blackout: true })`、`changeOptions(); close({ blackout: true })`、`close(); open(); close({ blackout: true })` はどれもブラックアウトします。決めるのは受け付け済みのフレームを書き切った直後で、それより後に届いた要求は採用しません。
 - `close()` の直前に `send()` したフレームも失われません。`close()` は受け付け済みのフレームを先に書き切ります。
 
