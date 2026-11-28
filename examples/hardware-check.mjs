@@ -1007,7 +1007,8 @@ async function itemExitWithoutClose() {
 	current?.notes.push(`fixture after exit: ${lit ? "still lit" : "dark"}`);
 
 	const reopen = createDmx({ ...baseOptions(), autoOpen: false }, "item15");
-	await retryOpen(reopen.dmx, 5000);
+	// Longer than the 5 s open timeout so one hung open() still leaves time to retry.
+	await retryOpen(reopen.dmx, 12_000);
 	check(true, "the port can be opened again after the child exited");
 	await closeDmx(reopen.dmx, { blackout: true });
 }
