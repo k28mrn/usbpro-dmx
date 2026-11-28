@@ -328,6 +328,106 @@ describe("automatic reconnection", () => {
 		expect(log.of("reconnecting").at(-1)?.delayMs).toBe(500);
 	});
 
+	it("R14: keeps the backoff while every reopened port fails to write", async () => {
+		const created = await openWithFrame({
+			reconnect: { initialDelayMs: 50, maxAttempts: 3 },
+		});
+		const { dmx, log } = created;
+		// The device opens again, but every write (the restore) fails.
+		await unplug(created, false);
+		await tick(1000);
+		expect(
+			log.of("reconnecting").map(({ attempt, delayMs }) => [attempt, delayMs]),
+		).toEqual([
+			[1, 50],
+			[2, 100],
+			[3, 200],
+		]);
+		expect(log.of("open").map((event) => event.reconnected)).toEqual([
+			false,
+			true,
+			true,
+			true,
+		]);
+		expect(log.of("close").map((event) => event.willReconnect)).toEqual([
+			true,
+			true,
+			true,
+			false,
+		]);
+		expect(log.names.at(-1)).toBe("error");
+		const error = log.errors[0] as UsbProDMXError;
+		expect(log.errors).toHaveLength(1);
+		expect(error.code).toBe(ErrorCode.reconnectFailed);
+		expect(error.message).toContain("3 attempt(s)");
+		expect(error.cause).toMatchObject({ code: ErrorCode.disconnected });
+		expect(dmx.state).toBe(PortState.closed);
+		expect(vi.getTimerCount()).toBe(0);
+		expect(openPorts()).toEqual([]);
+	});
+
+	it("R14: a close listener that closes suppresses the final error", async () => {
+		const created = await openWithFrame({
+			reconnect: { initialDelayMs: 50, maxAttempts: 1 },
+		});
+		const { dmx, log } = created;
+		await unplug(created, false);
+		dmx.on("close", ({ willReconnect }) => {
+			if (!willReconnect) void dmx.close();
+		});
+		await tick(1000);
+		expect(log.names).toEqual([
+			"open",
+			"close",
+			"reconnecting",
+			"open",
+			"close",
+		]);
+		expect(dmx.state).toBe(PortState.closed);
+	});
+
+	it("R15: a reopened port becomes stable after maxDelayMs or a write", async () => {
+		const { dmx, log } = createDmx({
+			keepAliveMs: 0,
+			reconnect: { initialDelayMs: 100, maxDelayMs: 1000 },
+		});
+		await tick(0);
+		const lose = (): void => {
+			control.serialPorts.at(-1)?.emit("error", new Error("EIO"));
+		};
+		const attempts = (): number[][] =>
+			log.of("reconnecting").map(({ attempt, delayMs }) => [attempt, delayMs]);
+		// Nothing was sent, so nothing is written after reopening.
+		lose();
+		await tick(100);
+		expect(log.of("open")).toHaveLength(2);
+		expect(vi.getTimerCount()).toBe(1);
+		// Lost before maxDelayMs: the reconnection continues.
+		await tick(999);
+		lose();
+		expect(attempts()).toEqual([
+			[1, 100],
+			[2, 200],
+		]);
+		await tick(200);
+		expect(log.of("open")).toHaveLength(3);
+		// Open for maxDelayMs without a loss: stable, the backoff restarts.
+		await tick(1000);
+		expect(vi.getTimerCount()).toBe(0);
+		lose();
+		expect(attempts().at(-1)).toEqual([1, 100]);
+		await tick(100);
+		expect(log.of("open")).toHaveLength(4);
+		// A successful write makes it stable at once.
+		const sent = send(dmx, frame(9));
+		await tick(0);
+		expect(sent.calls[0]?.status).toBe(SendStatus.success);
+		expect(vi.getTimerCount()).toBe(0);
+		lose();
+		expect(attempts().at(-1)).toEqual([1, 100]);
+		expect(log.errors).toEqual([]);
+	});
+
 	it("does not schedule an attempt when a close listener closes", async () => {
 		const created = await openWithFrame({ reconnect: true });
 		const { dmx, log } = created;

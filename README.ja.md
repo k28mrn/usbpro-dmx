@@ -137,7 +137,7 @@ const dmx = new UsbProDMX({
 | `initialDelayMs` | `500` | 最初の試行までの待ち時間（ms）。1〜2147483647。 |
 | `maxDelayMs` | `max(5000, initialDelayMs)` | 待ち時間の上限（ms）。`initialDelayMs`〜2147483647。`initialDelayMs` より小さい値は `RangeError` になります。 |
 | `factor` | `2` | 試行が失敗するたびに待ち時間に掛ける倍率。1 以上。 |
-| `maxAttempts` | `Infinity` | 連続で失敗したら諦める回数。諦めると `error` イベントを出します。1 以上の整数か `Infinity`。 |
+| `maxAttempts` | `Infinity` | 連続で失敗したら諦める回数。諦めると `error` イベントを出します。開き直したポートを安定する前に失った場合も、失敗した試行として数えます（[自動再接続](#自動再接続)を参照）。1 以上の整数か `Infinity`。 |
 
 不正な値を渡すと、コンストラクタと `changeOptions()` が `TypeError`（型の誤り）または `RangeError`（範囲外）を同期で投げます。値が `undefined` のキーは無視します。
 
@@ -366,12 +366,13 @@ dmx.on("error", (error) => console.error(error));
 ```
 
 - 再試行するのは、一度開いた接続を予期せず失ったときだけです。open の失敗は再試行しないので、パスの間違いはすぐに分かります。
-- 同じパスを 500、1000、2000、4000、5000、5000、…ms の間隔で開き直します（`min(maxDelayMs, initialDelayMs * factor ** (attempt - 1))`）。再接続に成功すると、間隔は最初に戻ります。
+- 同じパスを 500、1000、2000、4000、5000、5000、…ms の間隔で開き直します（`min(maxDelayMs, initialDelayMs * factor ** (attempt - 1))`）。
+- 試行回数と間隔が最初に戻るのは、開き直したポートが安定してからです。安定とは、そのポートで書き込み（復元したフレーム、新しいフレーム、keep-alive のいずれか）が成功するか、失わずに `maxDelayMs` だけ開いたままになることです。その前に失うと失敗した試行として数え、次の間隔も延びていきます。開けても書き込めないポートを、`initialDelayMs` 間隔で延々と開き直し続けることはありません。
 - イベントは `close { disconnected: true, willReconnect: true }`、`reconnecting { attempt: 1, delayMs: 500 }`、`reconnecting { attempt: 2, ... }`、…、最後に `open { reconnected: true }` の順に出ます。
 - 再接続すると、最新のフレームを自動で書き込みます。切断した時点のフレームか、再接続中に送った最も新しいフレームです。
 - 再接続中の `send()` の callback は `ERR_NOT_OPEN` になりますが、フレームは復元用に保持します。
 - 再接続中に呼んだ `open()` は、次の試行が成功したときに resolve します。
-- `maxAttempts` 回続けて失敗すると、`error` イベント（`ERR_RECONNECT_FAILED`、最後のエラーが `cause`）を出し、状態は `closed` になります。
+- `maxAttempts` 回続けて失敗すると、`error` イベント（`ERR_RECONNECT_FAILED`、最後のエラーが `cause`）を出し、状態は `closed` になります。最後の失敗が「開き直したポートを安定する前に失った」場合は、その喪失の `close` イベントが `willReconnect: false` になり、続いて `error` イベントが出ます。
 - 再接続が終わるまで、ポートを失った時点の `reconnect` の設定を使います。
 - `close()` と `changeOptions()` は再接続を止めます。`close` イベントのリスナーの中で `close()` を呼ぶと、最初の試行は予約されません。
 

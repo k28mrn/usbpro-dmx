@@ -224,6 +224,13 @@ export type LostHandler = (
 ) => void;
 
 /**
+ * Called synchronously after the first write of a connection that
+ * completed successfully.
+ * @param connection - The connection that wrote.
+ */
+export type WrittenHandler = (connection: Connection) => void;
+
+/**
  * Owns one open serial port and writes frames to it.
  *
  * At most one write is in flight. Frames submitted meanwhile are merged into
@@ -236,6 +243,7 @@ export class Connection {
 	readonly #minIntervalMs: number;
 	readonly #keepAliveMs: number;
 	readonly #onLost: LostHandler;
+	readonly #onFirstWrite: WrittenHandler | undefined;
 	#inFlight: Job | null = null;
 	#pending: Job | null = null;
 	#lastSent: Uint8Array | null = null;
@@ -250,17 +258,21 @@ export class Connection {
 	#released = false;
 	#lost = false;
 	#lostError: UsbProDMXError | undefined;
+	/** Set after the first successful write. */
+	#written = false;
 
 	/**
 	 * Takes ownership of an open port.
 	 * @param port - Open port.
 	 * @param options - Timing options.
 	 * @param onLost - Called when the port is lost while not stopping.
+	 * @param onFirstWrite - Called after the first successful write.
 	 */
 	constructor(
 		port: PortHandle,
 		options: ConnectionOptions,
 		onLost: LostHandler,
+		onFirstWrite?: WrittenHandler,
 	) {
 		this.#port = port;
 		this.#minIntervalMs = options.minIntervalMs;
@@ -269,6 +281,7 @@ export class Connection {
 				? Math.max(options.keepAliveMs, options.minIntervalMs)
 				: 0;
 		this.#onLost = onLost;
+		this.#onFirstWrite = onFirstWrite;
 		// These listeners are never removed: events after release are ignored.
 		port.on("error", (error) => this.#onPortEvent(error, "Port error"));
 		port.on("close", (error) => this.#onPortEvent(error, "Port closed"));
@@ -407,6 +420,10 @@ export class Connection {
 		}
 		this.#lastSent = job.frame;
 		this.#armKeepAlive();
+		if (!this.#written) {
+			this.#written = true;
+			this.#onFirstWrite?.(this);
+		}
 		complete(job.callbacks, SendStatus.success);
 		this.#notifyIdle();
 		this.#pump();

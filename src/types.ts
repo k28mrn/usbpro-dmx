@@ -1,11 +1,18 @@
 import type { SendStatus } from "./enums";
 
-/** Backoff settings for automatic reconnection. */
+/**
+ * Backoff settings for automatic reconnection.
+ *
+ * The attempt count and the delay start over only once a reopened port is
+ * stable: a write has succeeded on it, or it stayed open for `maxDelayMs`.
+ * A reopened port lost before that counts as a failed attempt.
+ */
 export interface ReconnectOptions {
 	/** Delay before the first attempt, in milliseconds. Default: `500`. */
 	initialDelayMs?: number;
 	/**
-	 * Upper bound of the delay, in milliseconds.
+	 * Upper bound of the delay, in milliseconds. Also the time a reopened port
+	 * must stay open without writes to be considered stable.
 	 * Default: `5000`, or `initialDelayMs` when that is larger.
 	 */
 	maxDelayMs?: number;
@@ -13,7 +20,8 @@ export interface ReconnectOptions {
 	factor?: number;
 	/**
 	 * Number of consecutive failed attempts before giving up with an `error`
-	 * event. Default: `Infinity`.
+	 * event. An attempt fails when the open fails, or when the reopened port
+	 * is lost before it is stable. Default: `Infinity`.
 	 */
 	maxAttempts?: number;
 }

@@ -138,7 +138,7 @@ const dmx = new UsbProDMX({
 | `initialDelayMs` | `500` | Delay before the first attempt, in ms. From 1 to 2147483647. |
 | `maxDelayMs` | `max(5000, initialDelayMs)` | Upper bound of the delay, in ms. From `initialDelayMs` to 2147483647; a smaller value throws a `RangeError`. |
 | `factor` | `2` | Multiplier applied to the delay after each failed attempt. At least 1. |
-| `maxAttempts` | `Infinity` | Consecutive failed attempts before giving up with an `error` event. An integer of at least 1, or `Infinity`. |
+| `maxAttempts` | `Infinity` | Consecutive failed attempts before giving up with an `error` event. A reopened port that is lost before it is stable also counts as a failed attempt (see [Auto reconnect](#auto-reconnect)). An integer of at least 1, or `Infinity`. |
 
 Invalid values throw a `TypeError` (wrong type) or a `RangeError` (out of range) synchronously from the constructor and from `changeOptions()`. Keys set to `undefined` are ignored.
 
@@ -367,12 +367,13 @@ dmx.on("error", (error) => console.error(error));
 ```
 
 - Only an established connection that is lost unexpectedly is retried. A failed open is not retried, so a wrong path fails fast.
-- The same path is opened again after 500, 1000, 2000, 4000, 5000, 5000, ... ms (`min(maxDelayMs, initialDelayMs * factor ** (attempt - 1))`). The delay starts over after a successful reconnection.
+- The same path is opened again after 500, 1000, 2000, 4000, 5000, 5000, ... ms (`min(maxDelayMs, initialDelayMs * factor ** (attempt - 1))`).
+- The attempt count and the delay start over only once the reopened port is stable: a write (the restored frame, a new frame or a keep-alive) has succeeded on it, or it stayed open for `maxDelayMs` without being lost. A port lost before that counts as a failed attempt, and the next delay keeps growing. So a port that opens but cannot be written to is not reopened every `initialDelayMs` forever.
 - Events: `close { disconnected: true, willReconnect: true }`, then `reconnecting { attempt: 1, delayMs: 500 }`, `reconnecting { attempt: 2, ... }`, ..., and finally `open { reconnected: true }`.
 - After reconnecting, the latest frame is written automatically: the frame at the time of the disconnection, or the newest frame sent while reconnecting.
 - While reconnecting, `send()` callbacks receive `ERR_NOT_OPEN`, but the frame is still kept for the restore.
 - `open()` called while reconnecting resolves when the next attempt succeeds.
-- After `maxAttempts` consecutive failures, an `error` event (`ERR_RECONNECT_FAILED`, with the last error as `cause`) is emitted and the state becomes `closed`.
+- After `maxAttempts` consecutive failures, an `error` event (`ERR_RECONNECT_FAILED`, with the last error as `cause`) is emitted and the state becomes `closed`. When the last failure is a reopened port that was lost before it was stable, the `close` event of that loss has `willReconnect: false` and the `error` event follows it.
 - The `reconnect` settings in effect when the port was lost are used until the reconnection ends.
 - `close()` and `changeOptions()` stop reconnecting. Calling `close()` inside a `close` listener stops it before the first attempt is scheduled.
 

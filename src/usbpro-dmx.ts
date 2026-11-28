@@ -5,6 +5,7 @@ import {
 	Connection,
 	closePort,
 	complete,
+	type PortHandle,
 	rethrowAsync,
 } from "./connection";
 import { DEFAULT_CLOSE_TIMEOUT_MS, MAX_TIMER_DELAY_MS } from "./constants";
@@ -70,6 +71,21 @@ interface ReconnectState {
 	waiters: Waiter[];
 	/** Backoff settings captured when the loss happened. */
 	options: ResolvedReconnectOptions;
+}
+
+/**
+ * A reconnection that reopened the port but whose connection is not stable
+ * yet. A loss before it becomes stable counts as a failed attempt.
+ */
+interface Probation {
+	/** Connection opened by the reconnection. */
+	conn: Connection;
+	/** Number of the attempt that opened the connection. */
+	attempt: number;
+	/** Backoff settings of the reconnection. */
+	options: ResolvedReconnectOptions;
+	/** Declares the connection stable after `maxDelayMs` without a loss. */
+	timer: NodeJS.Timeout;
 }
 
 /** Kind of the newest lifecycle operation queued by a public method. */
@@ -191,6 +207,12 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	#closeP: Promise<Error | null> | null = null;
 	/** Non-null only in the reconnecting state. */
 	#rc: ReconnectState | null = null;
+	/**
+	 * Reconnection whose connection is not stable yet: no write has succeeded
+	 * on it and it has been open for less than `maxDelayMs`. Non-null only in
+	 * the open state.
+	 */
+	#probation: Probation | null = null;
 
 	/**
 	 * Creates a controller. When `path` is set and `autoOpen` is not false,
@@ -276,6 +298,7 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 		this.#epoch++;
 		this.#dropHeld(canceledError("close() was called before the port opened."));
 		this.#stopReconnect(canceledError("close() stopped the reconnection."));
+		this.#endProbation();
 		this.#route = "reject";
 		let result: Promise<Error | null>;
 		if (this.#queued === "close" && this.#closeP) {
@@ -315,6 +338,7 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 		this.#stopReconnect(
 			canceledError("changeOptions() stopped the reconnection."),
 		);
+		this.#endProbation();
 		const reopen = next.autoOpen && next.path !== "";
 		this.#route = reopen ? "hold" : "reject";
 		if (this.#state !== PortState.closed) {
@@ -468,9 +492,7 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 			await closePort(port);
 			throw canceledError();
 		}
-		const conn = new Connection(port, this.#options, (lost, error) =>
-			this.#onConnLost(lost, error),
-		);
+		const conn = this.#createConnection(port);
 		this.#conn = conn;
 		this.#state = PortState.open;
 		this.#route = "conn";
@@ -526,24 +548,35 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 		// While closing, #runClose() owns the connection and reports the loss.
 		if (conn !== this.#conn || this.#state !== PortState.open) return;
 		this.#conn = null;
+		// A loss before the reconnected connection became stable continues
+		// that reconnection: the attempt counts as failed and the backoff grows.
+		const probation = this.#probation?.conn === conn ? this.#probation : null;
+		this.#endProbation();
 		const restore = conn.latestFrame;
 		// Release the port before any later open of the same path, including
 		// the first reconnect attempt.
 		this.#enqueue(() => conn.dispose()).catch(rethrowAsync);
-		const reconnect = this.#options.reconnect;
-		if (!reconnect) {
+		const reconnect = probation?.options ?? this.#options.reconnect;
+		const attempt = probation?.attempt ?? 0;
+		if (!reconnect || attempt >= reconnect.maxAttempts) {
 			this.#state = PortState.closed;
 			this.#route = "reject";
 			this.#held = null;
+			const epoch = this.#epoch;
 			this.#emitSafe("close", {
 				disconnected: true,
 				willReconnect: false,
 				error,
 			});
+			// The last attempt failed. A close() or changeOptions() in a close
+			// listener ended the reconnection explicitly, so it is not reported.
+			if (reconnect && epoch === this.#epoch) {
+				this.#emitSafe("error", reconnectFailedError(attempt, error));
+			}
 			return;
 		}
 		const rc: ReconnectState = {
-			attempt: 0,
+			attempt,
 			timer: null,
 			waiters: [],
 			options: reconnect,
@@ -618,18 +651,66 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 			await closePort(port);
 			return;
 		}
-		const conn = new Connection(port, this.#options, (lost, error) =>
-			this.#onConnLost(lost, error),
-		);
+		const conn = this.#createConnection(port);
 		this.#rc = null;
 		this.#conn = conn;
 		this.#state = PortState.open;
 		this.#route = "conn";
+		this.#startProbation(conn, rc);
 		const held = this.#held;
 		this.#held = null;
 		if (held) conn.submit(held.frame, held.callbacks);
 		for (const waiter of rc.waiters) waiter.resolve();
 		this.#emitSafe("open", { reconnected: true });
+	}
+
+	/**
+	 * Wraps an open port in a connection that reports to this instance.
+	 * @param port - Open port.
+	 */
+	#createConnection(port: PortHandle): Connection {
+		return new Connection(
+			port,
+			this.#options,
+			(lost, error) => this.#onConnLost(lost, error),
+			(written) => this.#onConnWritten(written),
+		);
+	}
+
+	/**
+	 * Keeps the backoff of a reconnection until its connection is stable.
+	 * @param conn - Connection opened by the reconnection.
+	 * @param rc - Reconnection that opened it.
+	 */
+	#startProbation(conn: Connection, rc: ReconnectState): void {
+		this.#endProbation();
+		const timer = setTimeout(() => {
+			if (this.#probation?.timer === timer) this.#probation = null;
+		}, rc.options.maxDelayMs);
+		// Bookkeeping alone must not keep the process running.
+		timer.unref();
+		this.#probation = {
+			conn,
+			attempt: rc.attempt,
+			options: rc.options,
+			timer,
+		};
+	}
+
+	/** Forgets the reconnection whose connection was not stable yet. */
+	#endProbation(): void {
+		const probation = this.#probation;
+		if (!probation) return;
+		this.#probation = null;
+		clearTimeout(probation.timer);
+	}
+
+	/**
+	 * Declares a reconnected connection stable after its first write.
+	 * @param conn - Connection that wrote.
+	 */
+	#onConnWritten(conn: Connection): void {
+		if (this.#probation?.conn === conn) this.#endProbation();
 	}
 
 	/**
