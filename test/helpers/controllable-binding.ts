@@ -1,9 +1,13 @@
+import { access } from "node:fs";
 import {
 	MockBinding,
 	type MockBindingInterface,
 	type MockPortBinding,
 } from "@serialport/binding-mock";
 import type { SerialPortMock } from "serialport";
+
+/** Binding operations that can go through real I/O (see `Control.realIo`). */
+export type IoOperation = "open" | "write" | "drain" | "close";
 
 /** Knobs that make the mock binding slow, fail or hang. */
 export interface Control {
@@ -25,6 +29,19 @@ export interface Control {
 	failClose: Error | null;
 	/** When true, drains never complete. */
 	hangDrain: boolean;
+	/**
+	 * When true, open, write, drain and close each wait for a request on the
+	 * libuv thread pool, like the native bindings. Their results then reach
+	 * JavaScript in the poll phase of the event loop instead of on the next
+	 * tick, which matters only with real timers.
+	 */
+	realIo: boolean;
+	/**
+	 * Called synchronously while the thread-pool request of an operation is
+	 * pending (with `realIo`), before its result can be delivered. Tests block
+	 * the event loop here.
+	 */
+	duringIo: ((operation: IoOperation) => void) | null;
 	/** Binding-level ports in the order they were opened. */
 	ports: MockPortBinding[];
 	/** Stream-level SerialPort instances in the order they were created. */
@@ -45,6 +62,8 @@ function createControl(): Control {
 		hangWrite: false,
 		failClose: null,
 		hangDrain: false,
+		realIo: false,
+		duringIo: null,
 		ports: [],
 		serialPorts: [],
 		log: [],
@@ -65,6 +84,21 @@ export function resetControl(): void {
  */
 function delay(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * With `control.realIo`, waits for a request on the libuv thread pool (an
+ * `fs.access()` of the working directory) and calls `control.duringIo`
+ * while it is pending. Does nothing otherwise.
+ * @param operation - Operation that performs the I/O.
+ */
+async function realIo(operation: IoOperation): Promise<void> {
+	if (!control.realIo) return;
+	const done = new Promise<void>((resolve, reject) => {
+		access(process.cwd(), (error) => (error ? reject(error) : resolve()));
+	});
+	control.duringIo?.(operation);
+	await done;
 }
 
 /** Creates an error that looks like an unplugged USB serial device. */
@@ -92,6 +126,7 @@ export const ControllableBinding: MockBindingInterface = {
 	async open(options) {
 		if (control.hangOpen) return new Promise<never>(() => {});
 		if (control.openDelayMs > 0) await delay(control.openDelayMs);
+		await realIo("open");
 		if (control.failOpen) throw control.failOpen;
 		const port = await MockBinding.open(options);
 		const path = options.path;
@@ -102,6 +137,7 @@ export const ControllableBinding: MockBindingInterface = {
 			control.log.push(`close:${path}`);
 			// The lock is released only when the original close runs.
 			if (control.closeDelayMs > 0) await delay(control.closeDelayMs);
+			await realIo("close");
 			if (control.failClose) throw control.failClose;
 			return close();
 		};
@@ -109,12 +145,14 @@ export const ControllableBinding: MockBindingInterface = {
 			control.log.push(`write:${path}`);
 			if (control.hangWrite) return new Promise<void>(() => {});
 			if (control.writeDelayMs > 0) await delay(control.writeDelayMs);
+			await realIo("write");
 			if (control.failWrite) throw control.failWrite;
 			return write(buffer);
 		};
 		port.drain = async () => {
 			control.log.push(`drain:${path}`);
 			if (control.hangDrain) return new Promise<void>(() => {});
+			await realIo("drain");
 			return drain();
 		};
 		control.log.push(`open:${path}`);

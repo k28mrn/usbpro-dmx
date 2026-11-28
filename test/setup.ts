@@ -34,7 +34,12 @@ vi.mock("serialport", async (importOriginal) => {
 });
 
 beforeEach(() => {
-	vi.useFakeTimers();
+	// setImmediate stays real. A time limit of the library expires from a
+	// setImmediate() queued by its timer (after the poll for I/O), and
+	// advanceTimersByTimeAsync() lets the real event loop run after every fake
+	// timer, so an expiry happens at the fake time of its timer. A faked
+	// setImmediate would run 1 ms of fake time later instead.
+	vi.useFakeTimers({ toNotFake: ["setImmediate", "clearImmediate"] });
 	createPorts();
 });
 

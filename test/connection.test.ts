@@ -1,10 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	attemptOpen,
 	Connection,
 	type ConnectionOptions,
 	closePort,
 	type PortHandle,
+	startDeadline,
 } from "../src/connection";
 import { ErrorCode, SendStatus } from "../src/enums";
 import { UsbProDMXError } from "../src/errors";
@@ -54,6 +55,52 @@ async function connect(
 	});
 	return { connection, port, lost };
 }
+
+describe("startDeadline", () => {
+	it("expires at the fake time of its timer", async () => {
+		let expiredAt: number | null = null;
+		const startedAt = Date.now();
+		startDeadline(100, () => {
+			expiredAt = Date.now() - startedAt;
+		});
+		await tick(99);
+		expect(expiredAt).toBeNull();
+		await tick(1);
+		expect(expiredAt).toBe(100);
+	});
+
+	it("never expires once canceled", async () => {
+		let expired = false;
+		const deadline = startDeadline(100, () => {
+			expired = true;
+		});
+		await tick(50);
+		deadline.cancel();
+		await tick(1000);
+		expect(expired).toBe(false);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("starts over when the progress changed during the expiry check", async () => {
+		let expiredAt: number | null = null;
+		const startedAt = Date.now();
+		// Read at the timer, then in the check: the first check sees a step
+		// that completed in between, the second one does not.
+		const values = [0, 1, 1, 1];
+		startDeadline(
+			100,
+			() => {
+				expiredAt = Date.now() - startedAt;
+			},
+			{ progress: () => values.shift() ?? 1 },
+		);
+		await tick(100);
+		expect(expiredAt).toBeNull();
+		await tick(100);
+		expect(expiredAt).toBe(200);
+		expect(values).toEqual([]);
+	});
+});
 
 describe("attemptOpen", () => {
 	it("opens a port", async () => {

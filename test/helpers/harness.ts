@@ -47,15 +47,25 @@ export function createPorts(...paths: string[]): void {
 
 /**
  * Advances the fake clock, letting promises and `process.nextTick` callbacks
- * run before and between timers.
+ * run before and between timers. With real timers, waits `ms` instead.
  * @param ms - Milliseconds to advance.
  */
 export async function tick(ms = 0): Promise<void> {
-	await vi.advanceTimersByTimeAsync(ms);
+	if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(ms);
+	else await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
- * Advances the fake clock in small steps until a promise settles.
+ * Blocks the event loop like a long synchronous task, without using the CPU.
+ * @param ms - Duration in milliseconds.
+ */
+export function blockEventLoop(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Advances the fake clock in small steps until a promise settles. With real
+ * timers, waits for it for at most `maxMs`.
  * @param promise - Promise to wait for.
  * @param maxMs - Upper bound of fake time to advance.
  * @param stepMs - Step size in milliseconds.
@@ -65,6 +75,7 @@ export async function settle<T>(
 	maxMs = 30000,
 	stepMs = 10,
 ): Promise<T> {
+	if (!vi.isFakeTimers()) return settleInRealTime(promise, maxMs);
 	let done = false;
 	promise.then(
 		() => {
@@ -80,6 +91,29 @@ export async function settle<T>(
 	}
 	if (!done) throw new Error(`Promise did not settle within ${maxMs} ms`);
 	return promise;
+}
+
+/**
+ * Waits for a promise with real timers.
+ * @param promise - Promise to wait for.
+ * @param maxMs - Upper bound in milliseconds.
+ */
+async function settleInRealTime<T>(
+	promise: Promise<T>,
+	maxMs: number,
+): Promise<T> {
+	let timer: NodeJS.Timeout | undefined;
+	const limit = new Promise<never>((_, reject) => {
+		timer = setTimeout(
+			() => reject(new Error(`Promise did not settle within ${maxMs} ms`)),
+			maxMs,
+		);
+	});
+	try {
+		return await Promise.race([promise, limit]);
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 /**

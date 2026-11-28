@@ -45,7 +45,10 @@ First release.
   `close()` is limited by `timeoutMs` (default 1000 ms) and reported as
   `ERR_CLOSE_TIMEOUT`, and an OS close that takes longer than 2 seconds is
   reported as `ERR_CLOSE_FAILED`. A close failure shared by several calls is
-  emitted with the `error` event only once.
+  emitted with the `error` event only once. Every time limit is judged only
+  after the event loop has delivered the I/O that completed meanwhile, so a
+  long synchronous task in the application does not by itself turn a
+  completed write, open or close into a timeout.
 - Typed events (`open`, `close`, `reconnecting`, `error`) through
   `EventEmitter<UsbProDMXEvents>`. Unplugging is reported by `close`, not by
   `error`.

@@ -147,6 +147,8 @@ Invalid values throw a `TypeError` (wrong type) or a `RangeError` (out of range)
 - `baudRate` must be a positive integer.
 - `minIntervalMs`, `keepAliveMs` and `writeTimeoutMs` must be finite numbers from 0 to 2147483647, the largest delay that `setTimeout` accepts. The same upper bound applies to `initialDelayMs` and `maxDelayMs`.
 
+**Time limits and a blocked event loop.** Node.js runs due timers before it delivers the results of I/O. So that a long synchronous task in your code cannot turn an operation that completed into a timeout, every time limit of usbpro-dmx (`writeTimeoutMs`, the `timeoutMs` of `close()`, and the fixed limits of 5 seconds for an OS open and 2 seconds for an OS close) is judged only after the event loop has delivered the I/O that completed meanwhile. In `close()`, when the flush has advanced by then (a write completed), the limit starts over for the remaining steps. Blocking the event loop can delay a timeout, but does not cause one by itself.
+
 ## API
 
 ### `new UsbProDMX(options?: OptionsProps)`
@@ -213,7 +215,7 @@ Writes the frames that were already accepted, optionally writes an all-zero fram
 
 - The promise always resolves; it never rejects. The callback receives `null` on success and the error on failure. Without a callback, a failure is emitted as an `error` event. When several calls share one close, every callback receives the error, but the `error` event is emitted at most once per failure.
 - `blackout`: write an all-zero frame before closing. Default: the `blackoutOnClose` option.
-- `timeoutMs`: upper bound for writing, blackout and draining, in ms (default `1000`). When it is exceeded, the remaining `send()` callbacks receive `ERR_CANCELED`, the port is closed anyway, and the close is reported as failed with `ERR_CLOSE_TIMEOUT` (the promise still resolves). If the OS close fails as well, that `ERR_CLOSE_FAILED` error is the `cause`. Values that are not finite numbers of 0 or more are ignored, and values above 2147483647 are capped.
+- `timeoutMs`: upper bound for writing, blackout and draining, in ms (default `1000`). It can start over when your code blocked the event loop during the flush (see [Time limits and a blocked event loop](#options)). When it is exceeded, the remaining `send()` callbacks receive `ERR_CANCELED`, the port is closed anyway, and the close is reported as failed with `ERR_CLOSE_TIMEOUT` (the promise still resolves). If the OS close fails as well, that `ERR_CLOSE_FAILED` error is the `cause`. Values that are not finite numbers of 0 or more are ignored, and values above 2147483647 are capped.
 - If the operating system does not finish closing the port within 2 seconds, the close completes with `ERR_CLOSE_FAILED`.
 - While opening: cancels the open. No `open` or `close` event is emitted, and a pending `open()` rejects with `ERR_CANCELED`. If the operating system is still opening the port, the close waits for it, but for no longer than the 5-second limit of an open.
 - While reconnecting: stops reconnecting. No additional `close` event is emitted (it was emitted at the disconnection).

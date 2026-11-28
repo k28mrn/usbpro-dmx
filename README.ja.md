@@ -146,6 +146,8 @@ const dmx = new UsbProDMX({
 - `baudRate` は正の整数です。
 - `minIntervalMs`、`keepAliveMs`、`writeTimeoutMs` は 0〜2147483647 の有限の数です。2147483647 は `setTimeout` が受け付ける最大の待ち時間で、`initialDelayMs` と `maxDelayMs` の上限も同じです。
 
+**時間上限とイベントループの停止。** Node.js は、期限の来たタイマーを I/O の結果より先に処理します。利用者のコードの長い同期処理のせいで、完了していた操作が時間切れにならないように、usbpro-dmx の時間上限（`writeTimeoutMs`、`close()` の `timeoutMs`、OS の open の 5 秒、OS の close の 2 秒）はすべて、その間に完了した I/O の結果をイベントループが届け終えてから判定します。`close()` では、その時点でフラッシュが進んでいた（書き込みが完了していた）場合、残りの手順に上限をかけ直します。イベントループを止めると時間切れの判定が遅れることはありますが、止めただけで時間切れになることはありません。
+
 ## API
 
 ### `new UsbProDMX(options?: OptionsProps)`
@@ -212,7 +214,7 @@ type CloseCallback = (error?: Error | null) => void;
 
 - Promise は必ず resolve し、reject しません。callback は成功で `null`、失敗でそのエラーを受け取ります。callback がないときの失敗は `error` イベントで通知します。1 つの close を複数の呼び出しで共有した場合、callback はそれぞれエラーを受け取りますが、`error` イベントは 1 回の失敗につき最大 1 回です。
 - `blackout`: 閉じる前に全 0 のフレームを書きます。既定値は `blackoutOnClose` オプションです。
-- `timeoutMs`: 書き切り・ブラックアウト・drain 全体の上限（ms、既定 `1000`）。超えると、残っている `send()` の callback は `ERR_CANCELED` を受け取り、ポートはそのまま閉じ、close は `ERR_CLOSE_TIMEOUT` の失敗として通知します（Promise は resolve します）。続く OS の close も失敗した場合は、その `ERR_CLOSE_FAILED` が `cause` に入ります。0 以上の有限の数でない値は無視し、2147483647 を超える値は 2147483647 に丸めます。
+- `timeoutMs`: 書き切り・ブラックアウト・drain 全体の上限（ms、既定 `1000`）。書き切りの途中で利用者のコードがイベントループを止めた場合は、上限をかけ直すことがあります（[時間上限とイベントループの停止](#オプション)を参照）。超えると、残っている `send()` の callback は `ERR_CANCELED` を受け取り、ポートはそのまま閉じ、close は `ERR_CLOSE_TIMEOUT` の失敗として通知します（Promise は resolve します）。続く OS の close も失敗した場合は、その `ERR_CLOSE_FAILED` が `cause` に入ります。0 以上の有限の数でない値は無視し、2147483647 を超える値は 2147483647 に丸めます。
 - OS がポートを 2 秒以内に閉じ終えなければ、`ERR_CLOSE_FAILED` で完了します。
 - 開いている途中: open を取り消します。`open` / `close` イベントは出さず、待っている `open()` は `ERR_CANCELED` で reject します。OS がまだポートを開いている最中なら close はそれを待ちますが、待つのは open の上限の 5 秒までです。
 - 再接続中: 再接続を止めます。`close` イベントは切断時に出しているので、もう一度は出しません。

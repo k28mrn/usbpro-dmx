@@ -102,29 +102,103 @@ export function complete(
 	});
 }
 
-/**
- * Waits using `setTimeout`.
- * @param ms - Delay in milliseconds.
- */
-function delay(ms: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, ms));
+/** A time limit started by `startDeadline()`. */
+export interface Deadline {
+	/** Stops the time limit; its expiry handler is not called afterwards. */
+	cancel(): void;
+}
+
+/** Options of `startDeadline()`. */
+export interface DeadlineOptions {
+	/** Do not keep the process alive for this time limit alone. */
+	unref?: boolean;
+	/**
+	 * Returns the number of completed steps of a multi-step operation. When
+	 * it changes while the expiry is being checked, the operation was still
+	 * advancing once the event loop delivered its I/O, and the time limit
+	 * starts over instead of expiring.
+	 */
+	progress?: () => number;
 }
 
 /**
- * Waits for a promise with an upper bound.
- * The timer is cleared as soon as the promise settles.
+ * Calls `onExpire` once `ms` milliseconds have passed, unless canceled
+ * first, but only after the event loop has delivered the I/O that completed
+ * by then.
+ *
+ * Node.js runs due timers before it polls for I/O. After a long synchronous
+ * task blocked the event loop past `ms`, a plain timer would run before the
+ * callback of an operation that completed during the block, and report it as
+ * timed out. The timer therefore only queues a `setImmediate()`, which runs
+ * after the next poll for I/O, and the expiry is decided there. An operation
+ * that completed in time cancels the time limit from its callback first.
+ * @param ms - Time limit in milliseconds.
+ * @param onExpire - Called when the time limit has passed.
+ * @param options - Options; see `DeadlineOptions`.
+ */
+export function startDeadline(
+	ms: number,
+	onExpire: () => void,
+	options: DeadlineOptions = {},
+): Deadline {
+	const { unref = false, progress } = options;
+	let timer: NodeJS.Timeout | null = null;
+	let check: NodeJS.Immediate | null = null;
+	/** Starts (or restarts) the timer of the time limit. */
+	const arm = (): void => {
+		timer = setTimeout(() => {
+			timer = null;
+			const before = progress?.();
+			check = setImmediate(() => {
+				check = null;
+				if (progress && progress() !== before) arm();
+				else onExpire();
+			});
+			if (unref) check.unref();
+		}, ms);
+		if (unref) timer.unref();
+	};
+	arm();
+	return {
+		cancel: () => {
+			if (timer) clearTimeout(timer);
+			if (check) clearImmediate(check);
+			timer = null;
+			check = null;
+		},
+	};
+}
+
+/**
+ * Waits `ms` milliseconds, and then until the event loop has polled for I/O,
+ * so that a check made afterwards sees I/O that completed meanwhile.
+ * @param ms - Delay in milliseconds.
+ */
+function pause(ms: number): Promise<void> {
+	return new Promise((resolve) => {
+		startDeadline(ms, resolve);
+	});
+}
+
+/**
+ * Waits for a promise with a time limit (see `startDeadline()`). The time
+ * limit is canceled as soon as the promise settles.
  * @param promise - Promise to wait for.
- * @param timeoutMs - Upper bound in milliseconds.
+ * @param timeoutMs - Time limit in milliseconds.
+ * @param progress - Progress of a multi-step operation, if any.
  * @returns `true` when the promise settled in time.
  */
 function withTimeout(
 	promise: Promise<unknown>,
 	timeoutMs: number,
+	progress?: () => number,
 ): Promise<boolean> {
 	return new Promise((resolve) => {
-		const timer = setTimeout(() => resolve(false), timeoutMs);
+		const deadline = startDeadline(timeoutMs, () => resolve(false), {
+			progress,
+		});
 		const finish = (): void => {
-			clearTimeout(timer);
+			deadline.cancel();
 			resolve(true);
 		};
 		promise.then(finish, finish);
@@ -138,15 +212,17 @@ function withTimeout(
  * emitted after the caller stopped listening never crash the process.
  * Exceptions thrown by the SerialPort constructor are reported as rejections.
  *
- * An open that does not complete within `OPEN_TIMEOUT_MS` is rejected with a
+ * An open that does not complete within `timeoutMs` is rejected with a
  * `TimeoutError`. If the OS open succeeds later, the port is closed quietly
  * so that it does not leak.
  * @param path - Port path.
  * @param baudRate - Baud rate passed to the driver.
+ * @param timeoutMs - Time limit of the open; tests pass a shorter one.
  */
 export function attemptOpen(
 	path: string,
 	baudRate: number,
+	timeoutMs = OPEN_TIMEOUT_MS,
 ): Promise<PortHandle> {
 	return new Promise((resolve, reject) => {
 		let port: SerialPort;
@@ -158,19 +234,17 @@ export function attemptOpen(
 		}
 		port.on("error", ignore);
 		let timedOut = false;
-		const timer = setTimeout(() => {
+		const deadline = startDeadline(timeoutMs, () => {
 			timedOut = true;
-			reject(
-				timeoutError(`Open did not complete within ${OPEN_TIMEOUT_MS} ms`),
-			);
-		}, OPEN_TIMEOUT_MS);
+			reject(timeoutError(`Open did not complete within ${timeoutMs} ms`));
+		});
 		port.open((error) => {
 			if (timedOut) {
 				// Nobody waits for this port any more: release it.
 				if (!error) void closePort(port);
 				return;
 			}
-			clearTimeout(timer);
+			deadline.cancel();
 			if (error) reject(error);
 			else resolve(port);
 		});
@@ -184,12 +258,16 @@ export function attemptOpen(
  * write), this polls `closing` instead of relying on the `close` event, which
  * a failed write emits before the OS close is done.
  * @param port - Port to close.
+ * @param timeoutMs - Time limit of the OS close; tests pass a shorter one.
  * @returns `null` on success, or the close error.
  */
-export async function closePort(port: PortHandle): Promise<Error | null> {
+export async function closePort(
+	port: PortHandle,
+	timeoutMs = CLOSE_TIMEOUT_MS,
+): Promise<Error | null> {
 	if (port.isOpen) {
 		let result: Error | null = closeFailedError(
-			new Error(`OS close did not finish within ${CLOSE_TIMEOUT_MS} ms`),
+			new Error(`OS close did not finish within ${timeoutMs} ms`),
 		);
 		const closed = new Promise<void>((resolve) => {
 			port.close((error) => {
@@ -197,7 +275,7 @@ export async function closePort(port: PortHandle): Promise<Error | null> {
 				resolve();
 			});
 		});
-		await withTimeout(closed, CLOSE_TIMEOUT_MS);
+		await withTimeout(closed, timeoutMs);
 		return result;
 	}
 	for (
@@ -205,7 +283,9 @@ export async function closePort(port: PortHandle): Promise<Error | null> {
 		port.closing && waited < CLOSE_POLL_LIMIT_MS;
 		waited += CLOSE_POLL_INTERVAL_MS
 	) {
-		await delay(CLOSE_POLL_INTERVAL_MS);
+		// Each check follows a poll for I/O, so that the last one sees an OS
+		// close that completed while the event loop was blocked.
+		await pause(CLOSE_POLL_INTERVAL_MS);
 	}
 	return null;
 }
@@ -289,7 +369,9 @@ export class Connection {
 	/** Timer of the next keep-alive write. */
 	#keepAliveTimer: NodeJS.Timeout | null = null;
 	/** Watchdog of the write in flight; see #armWriteTimer(). */
-	#writeTimer: NodeJS.Timeout | null = null;
+	#writeTimer: Deadline | null = null;
+	/** Number of successful writes; the progress of a shutdown's flush. */
+	#completedWrites = 0;
 	/** Resolvers of `#idle()` waiting for nothing to be in flight or pending. */
 	#idleWaiters: (() => void)[] = [];
 	/** Set by shutdown() and dispose(); disables throttling and keep-alive. */
@@ -393,7 +475,13 @@ export class Connection {
 		if (options.blackout) this.#blackoutRequested = true;
 		let timedOut = false;
 		if (!this.#lost && !this.#released) {
-			const finished = await withTimeout(this.#flush(), options.timeoutMs);
+			// A flush that a blocked event loop held back gets a new time limit
+			// for its remaining steps (see startDeadline()).
+			const finished = await withTimeout(
+				this.#flush(),
+				options.timeoutMs,
+				() => this.#completedWrites,
+			);
 			if (!finished) {
 				timedOut = true;
 				this.#abandon(
@@ -479,6 +567,7 @@ export class Connection {
 			this.#fail(error, job);
 			return;
 		}
+		this.#completedWrites += 1;
 		this.#lastSent = job.frame;
 		this.#armKeepAlive();
 		if (!this.#written) {
@@ -585,25 +674,29 @@ export class Connection {
 	/**
 	 * Watches the write in flight. A write that neither completes nor fails
 	 * within `writeTimeoutMs` is treated as a loss of the port; its late
-	 * completion is then ignored. Not armed while stopping, where the
-	 * shutdown timeout applies instead.
+	 * completion is then ignored. The expiry is checked after the event loop
+	 * has delivered completed I/O (see `startDeadline()`), so a write that
+	 * completed while the event loop was blocked is not reported as lost. Not
+	 * armed while stopping, where the shutdown timeout applies instead.
 	 * @param job - Job being written.
 	 */
 	#armWriteTimer(job: Job): void {
 		if (this.#writeTimeoutMs <= 0 || this.#stopping) return;
-		const timer = setTimeout(() => {
-			this.#writeTimer = null;
-			if (this.#inFlight !== job) return;
-			this.#fail(
-				timeoutError(
-					`Write did not complete within ${this.#writeTimeoutMs} ms`,
-				),
-				job,
-			);
-		}, this.#writeTimeoutMs);
-		// The watchdog alone must not keep the process running.
-		timer.unref();
-		this.#writeTimer = timer;
+		this.#writeTimer = startDeadline(
+			this.#writeTimeoutMs,
+			() => {
+				this.#writeTimer = null;
+				if (this.#inFlight !== job) return;
+				this.#fail(
+					timeoutError(
+						`Write did not complete within ${this.#writeTimeoutMs} ms`,
+					),
+					job,
+				);
+			},
+			// The watchdog alone must not keep the process running.
+			{ unref: true },
+		);
 	}
 
 	/** Schedules a keep-alive write after the configured idle time. */
@@ -645,11 +738,9 @@ export class Connection {
 		this.#clearWriteTimer();
 	}
 
-	/** Clears the watchdog of the write in flight. */
+	/** Cancels the watchdog of the write in flight, including its check. */
 	#clearWriteTimer(): void {
-		if (this.#writeTimer) {
-			clearTimeout(this.#writeTimer);
-			this.#writeTimer = null;
-		}
+		this.#writeTimer?.cancel();
+		this.#writeTimer = null;
 	}
 }

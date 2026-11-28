@@ -21,6 +21,7 @@
 | open の上限時間 | 内部定数 `OPEN_TIMEOUT_MS = 5000`。超えたら `ERR_OPEN_FAILED`（cause は `name: "TimeoutError"` の Error）。公開オプションにはしない | OS の open が返らないと `close()` も完了しないため（ユーザー選択） |
 | 書き込みの監視タイマー | 公開オプション `writeTimeoutMs`（既定 2000、0 で無効）。超えたら接続の喪失（`ERR_DISCONNECTED`、cause は `name: "TimeoutError"`）として通常の喪失経路へ | 完了も失敗もしない write で `#inFlight` が残り、keep-alive・send callback・state が止まるのを防ぐ（ユーザー選択） |
 | close のタイムアウト | フラッシュが `timeoutMs` を超えたらポートは強制的に閉じ、`ERR_CLOSE_TIMEOUT` を close の失敗として通知（Promise は resolve） | 消灯が書けなかった可能性を利用者が知れるようにする（ユーザー決定） |
+| 時間上限の判定 | タイマーの発火では決めず、`setImmediate` で I/O のポーリングを 1 回挟んでから判定する（共通ヘルパー `startDeadline`。書き込みの監視・open の 5 秒・close の `timeoutMs`・OS close の 2 秒とそのポーリング）。close のフラッシュは、その間に書き込みが完了していたら残りの手順に上限をかけ直す | Node はループの各周回でタイマーを I/O より先に処理する。利用者の同期処理でループが上限より長く止まると、止まっている間に完了した I/O の callback より先にタイマーが発火し、成功した操作を時間切れと誤判定するため（レビュー指摘。実機で確認済み） |
 | 型付きイベント | `extends EventEmitter<UsbProDMXEvents>` | 実行時コード増なし（@types/node 22 で利用可） |
 
 ## A1. 公開 API
@@ -240,6 +241,7 @@ async #runClose(blackout, timeoutMs, finish): Promise<Error | null> {
 ```
 - `attemptOpen`: `new SerialPort({ path, baudRate, autoOpen: false })` 直後に**外さない** `error` リスナーを付けてから `port.open(cb)`。コンストラクタの throw も open 失敗扱い
   - `OPEN_TIMEOUT_MS`（5000）以内に open の callback が返らなければ `name: "TimeoutError"`、message `Open did not complete within 5000 ms` の Error で reject（呼び出し側で `ERR_OPEN_FAILED` の cause になる）。再接続の試行でも同じで、失敗した試行として数える
+  - 上限の判定は `startDeadline`（§A3「時間上限の判定」）。上限は第 3 引数で差し替えられる（テスト専用。`UsbProDMX` は常に既定値で呼ぶ）
   - 上限後に遅れて open が成功したら、そのポートを `closePort` で静かに閉じてリークさせない（失敗なら何もしない）
   - これにより、開いている途中の `close()`（キューで `#runOpen` の後ろに並ぶ）も最長で上限時間までに完了する
 - `#emitSafe`: リスナー例外を `queueMicrotask(() => { throw e; })` で外へ逃がし内部チェーンを壊さない
@@ -293,12 +295,12 @@ submit(frame, callbacks) {
 	if (wait > 0) { this.#throttleTimer ??= setTimeout(() => { this.#throttleTimer = null; this.#pump(); }, wait); return; }
 	const job = this.#pending; this.#pending = null; this.#inFlight = job;
 	this.#lastWriteStart = Date.now(); clearTimeout(this.#keepAliveTimer);
-	this.#armWriteTimer(job);                       // writeTimeoutMs 後も #inFlight === job なら #fail(TimeoutError, job)
+	this.#armWriteTimer(job);                       // writeTimeoutMs 後（I/O のポーリングの後）も #inFlight === job なら #fail(TimeoutError, job)
 	this.#port.write(buildPacket(job.frame), (err) => this.#onWriteDone(job, err));
 }
 #onWriteDone(job, err) {
 	if (this.#inFlight !== job) return;            // 喪失（監視タイマー含む）・shutdown タイムアウトで捨てた job の遅い完了は無視
-	this.#inFlight = null; clearTimeout(this.#writeTimer);
+	this.#inFlight = null; this.#writeTimer?.cancel();   // タイマーと判定用の immediate の両方を解除
 	if (err) return this.#fail(err, job);
 	this.#lastSent = job.frame;
 	this.#armKeepAlive();
@@ -321,6 +323,7 @@ submit(frame, callbacks) {
 - write 失敗 = 接続喪失（その後のストリームは使えない）。`#lastSent` 破棄
 - port の `error` / `close` リスナーは**外さない**（停止中・喪失後は無視）
 - `dispose()`: `port.isOpen` なら close。そうでなければ `port.closing` が false になるまで 10ms 間隔で待つ（最大 1 秒）。write 失敗直後の最初の `close` イベントは OS close 完了前に出るので合図にしない
+  - 待ちは回数で数える（100 回）。各回の確認は I/O のポーリングの後に行う（`startDeadline` で 10ms 待つ）ので、ループが止まっている間に終わった OS close も最後の確認で見える
 
 ### close 時の保留 write（`Connection.shutdown`）
 ```ts
@@ -346,9 +349,23 @@ async #flush() {                                      // shutdown は options.bl
 }
 ```
 - フラッシュ・blackout・drain 全体に `timeoutMs`（既定 1000）。超えたら強制クローズし、`ERR_CLOSE_TIMEOUT` を返す
+  - 判定は `startDeadline` に `progress`（成功した書き込みの数）を渡して行う。ループが止まっていた間に書き込みが完了していた（判定のための I/O のポーリングで進んだ）なら、残りの手順（次の書き込み・drain）に `timeoutMs` をかけ直す。drain は書き込みの完了を待ってから始まる別の I/O なので、ポーリング 1 回分の猶予では間に合わない
   - 保留中の send callback は `ERR_CANCELED`。close の Promise は resolve し、エラーは close の callback（なければ `error` イベント）へ。changeOptions の内部 close では `error` イベント
   - close 失敗（`ERR_CLOSE_FAILED`）とタイムアウトが重なったら先に起きた方を通知し、もう一方を `cause` に入れる。タイムアウトは必ず OS close より先に起きるので、実際には `ERR_CLOSE_TIMEOUT`（cause: `ERR_CLOSE_FAILED`）になる
 - `drain` は `port.isOpen` のときだけ（未 open では callback が返らない）
+
+### 時間上限の判定（`startDeadline`）
+```ts
+startDeadline(ms, onExpire, { unref?, progress? }): { cancel() }
+// setTimeout(ms) → setImmediate → （progress が変わっていれば setTimeout からやり直す）→ onExpire()
+```
+- Node はループの各周回で、期限の来たタイマーを I/O のポーリングより先に処理する。利用者の同期処理（`Atomics.wait`・重い計算など）でループが上限より長く止まると、止まっている間に完了した I/O の callback より先にタイマーが発火する。そのまま判定すると、成功した書き込み・open・close を時間切れと誤判定する（レビュアーが実バインディングで確認。完了済みのスレッドプール処理が、タイマー時点では 20 回中 20 回未完了に見え、`setImmediate` の後では 0 回）
+- そこでタイマーは `setImmediate` を積むだけにし、判定はその中（ポーリングの後の check フェーズ）で行う。時間内に終わった操作は、ポーリングで届いた callback の中で `cancel()` するので、判定は走らない
+- `cancel()` はタイマーと判定用の immediate の両方を解除する。書き込みの監視は `#clearWriteTimer`（完了・喪失・shutdown のすべての経路で呼ばれる）で解除する
+- `progress`: 複数の手順からなる操作（close のフラッシュ）用。タイマー発火時と判定時で値が変わっていれば、ループに止められていた手順が進んだので、上限を最初からやり直す。手順の数は有限（書き込み中・保留・全 0・drain）なので、やり直しも有限回
+- `unref`: 書き込みの監視だけが使う（タイマーと immediate の両方を unref）
+- 適用先: 書き込みの監視（`writeTimeoutMs`）、open の上限（5 秒）、close のフラッシュ（`timeoutMs`、`progress` あり）、OS close の上限（2 秒）、serialport が始めた close を待つポーリング（`pause`）
+- ループの停止で判定が遅れることはあるが、停止だけで時間切れにはならない。本当に返らない操作（`hangWrite` など）は、停止の後も従来どおり時間切れになる
 
 ## A4. keep-alive
 - `keepAliveMs` 既定 1000、0 で無効。実効値 `max(keepAliveMs, minIntervalMs)`
@@ -363,11 +380,12 @@ async #flush() {                                      // shutdown は options.bl
 ### 書き込みの監視タイマー（`writeTimeoutMs`）
 - 既定 2000、0 で無効。検証はほかのタイマー系と同じ（0〜2^31−1 の有限数）
 - write 開始時に張り、完了・失敗で解除。ユーザーの書き込みでも keep-alive の書き込みでも、`writeTimeoutMs` 以内に完了しなければ `#fail(cause, job)` で通常の喪失経路（`close {disconnected:true}`、再接続有効なら reconnecting）
+- 判定は `startDeadline`（§A3）。タイマーの後に I/O のポーリングを 1 回挟み、それでも `#inFlight === job` なら喪失とする。ループが止まっている間に完了した書き込みは喪失にしない
 - cause は `name: "TimeoutError"`、message `Write did not complete within <n> ms` の Error。実機確認スクリプトはこの `name` で「書き込みエラーによる検出」と「監視タイマーによる検出」を区別するので、形を変えない
 - 喪失を宣言した後でハングしていた write が返っても無視（`#inFlight !== job`）
 - shutdown（close）中は張らず、張っていれば解除する。close の `timeoutMs` に任せる
 - 喪失後の `dispose()` は write が残ったままの `port.close` になり得るが、`closePort` の既存の上限（2 秒）で打ち切る
-- タイマーは `unref()`（監視だけでプロセスを生かさない）
+- タイマーと判定用の immediate は `unref()`（監視だけでプロセスを生かさない）
 
 ## A5. 自動再接続
 - 既定無効。`reconnect: true` で既定値、オブジェクトで個別指定
@@ -449,7 +467,7 @@ usbpro-dmx/
 │  ├─ helpers/controllable-binding.ts / helpers/harness.ts（生成・イベント記録・パケット分解）
 │  ├─ types/usage.ts（コンパイルのみ、@ts-expect-error 入り）
 │  ├─ smoke/cjs.cjs, smoke/esm.mjs
-│  └─ packet / options / lifecycle / send / keepalive / reconnect / close-blackout / list .test.ts
+│  └─ packet / options / binding / connection / lifecycle / send / keepalive / reconnect / close-blackout / list / event-loop .test.ts
 ├─ .editorconfig .gitignore .node-version(24) biome.json
 ├─ CHANGELOG.md LICENSE(MIT, Copyright (c) 2026 K28) README.md README.ja.md
 └─ package.json package-lock.json tsconfig.json tsconfig.build.json vitest.config.mts
@@ -607,6 +625,8 @@ class SerialPort extends actual.SerialPortMock {
 - 書き込みバイト列は `control.ports[i].recording`（`createPort(path, { record: true })`）
 - 抜線 = `failWrite` に ENXIO、不在 = `failOpen`、再挿入 = `failOpen = null`
 - モックは `process.nextTick` を使うので fake timers 下は `await vi.advanceTimersByTimeAsync()`
+- fake timers は `vi.useFakeTimers({ toNotFake: ["setImmediate", "clearImmediate"] })`。時間上限は `setImmediate` で判定する（§A3）。`advanceTimersByTimeAsync` は偽のタイマーを 1 つ実行するたびに本物のイベントループを回すので、本物の `setImmediate` ならタイマーと同じ偽の時刻で判定が走る（偽の `setImmediate` は tick 中だと 1ms 後に積まれ、すべての上限が 1ms ずれる）
+- `control.realIo`: open・write・drain・close がそれぞれスレッドプールの要求（`fs.access`）を 1 回待つ。結果が実バインディングと同じくポーリングのフェーズで届く（実タイマーのテスト用）。`control.duringIo(operation)` はその要求の完了前に同期で呼ばれ、テストはここでループを止める
 - 各テスト後に `MockBinding.reset()`・`control` 初期化・`vi.getTimerCount() === 0` 確認
 
 ### packet / options
@@ -685,6 +705,20 @@ class SerialPort extends actual.SerialPortMock {
 - R17 再接続を待っている `open()` は `changeOptions()` で `ERR_CANCELED` になる
 - R14 `initialDelayMs: 50, maxAttempts: 3` で open は成功するが書き込みが失敗し続けると、遅延が 50 / 100 / 200 と延び、3 回で `ERR_RECONNECT_FAILED`（最後の `close` は `willReconnect:false`）、タイマー・ポートが残らない。最後の `close` のリスナーで `close()` すると `error` は出ない
 - R15 未安定（`maxDelayMs` 未満）の喪失は試行回数を引き継ぐ。`maxDelayMs` 経過または書き込み成功で安定し、次の喪失は attempt 1
+
+### 時間上限とイベントループの停止（実タイマー、`test/event-loop.test.ts`）
+fake timers には I/O のフェーズがないので再現できない。`vi.useRealTimers()` と `control.realIo` で、上限 150ms、停止 400ms（`Atomics.wait`）にして実際のイベントループで確かめる。ループを止めるのは、I/O の要求が出ていて結果がまだ届いていない間（その操作の上限のタイマーは動いている）。
+- EL1 `send()` の直後に同期処理で止めても、書き込みは success で喪失にならない
+- EL2 `setImmediate` の callback・fs の callback・I/O の後の Promise 継続の中で `send()` してすぐ止めても同じ（レビュアーの再現条件）
+- EL3 40Hz のアニメーション中、送信の直後に上の 3 つと `queueMicrotask` で止めても `close` は出ず、callback はすべて success
+- EL4 本当に返らない書き込み（`hangWrite`）は、止めた後も監視タイマーで喪失になる（cause は TimeoutError）
+- EL5 open の上限（`attemptOpen` の第 3 引数）は、止まっている間に完了した open を成功にする
+- EL6 close のフラッシュ中（保留フレームの書き込み中）に止めても、残りの全 0 と drain が書けて close の callback は `null`。フレームは 1・2・全 0 の順（`progress` によるやり直しがないと、drain が止まった後に始まるので `ERR_CLOSE_TIMEOUT` になる）
+- EL7 本当に返らない drain（`hangDrain`）は、止めた後も `ERR_CLOSE_TIMEOUT`
+- EL8 OS close の上限（`closePort` の第 2 引数）は、止まっている間に完了した close を成功（`null`）にする
+- EL9 監視タイマーの発火と判定の間に `close()` が始まると、判定は解除され、返らない書き込みは close のタイムアウトで処理される（send callback は `ERR_CANCELED`、`close` に error なし）
+- `startDeadline` 単体（fake timers）: タイマーと同じ偽の時刻で期限切れ、`cancel()` 後は呼ばれずタイマーも残らない、判定中に `progress` が変わるとやり直す
+- 修正前のコードでは EL1・EL2・EL3・EL5・EL6・EL8 が失敗し、EL4・EL7 は通る（EL9 は判定の解除を外すと失敗する）
 
 ### close・blackout・list・型・スモーク
 - B1 `close({blackout:true})` の最後の書き込みが直前と同 ch 数の全 0 / B2 `blackoutOnClose: true` で `close()` が blackout、`close({blackout:false})` で上書き可 / B3 未送信なら 512ch 全 0 / B4 直前が全 0 なら追加書き込みなし / B5 A（書き込み中）・B（保留）・`close({blackout:true})` で A・B・全 0 の順 / B6 `hangWrite` で timeoutMs 後に resolve、close の callback は `ERR_CLOSE_TIMEOUT`（callback なしなら `error` イベント、changeOptions でも `error`）、未完了 callback は `ERR_CANCELED`、ポートは閉じる。blackout あり・なしの両方。続く OS close の失敗は cause / B7 opening / reconnecting / closed では blackout しない / B8 changeOptions が旧ポートに全 0（`blackoutOnClose: true`）/ B9 `close(cb)`・`close(opts, cb)`・`close(イベント風オブジェクト)` の解釈 / B10 close 前に drain を呼ぶ
