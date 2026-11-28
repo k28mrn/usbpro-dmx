@@ -224,6 +224,8 @@ export interface ConnectionOptions {
 	minIntervalMs: number;
 	/** Keep-alive interval in milliseconds, `0` when disabled. */
 	keepAliveMs: number;
+	/** Time limit of one write in milliseconds, `0` when disabled. */
+	writeTimeoutMs: number;
 }
 
 /** Options of `Connection.shutdown()`. */
@@ -263,6 +265,7 @@ export class Connection {
 	readonly #port: PortHandle;
 	readonly #minIntervalMs: number;
 	readonly #keepAliveMs: number;
+	readonly #writeTimeoutMs: number;
 	readonly #onLost: LostHandler;
 	readonly #onFirstWrite: WrittenHandler | undefined;
 	#inFlight: Job | null = null;
@@ -272,6 +275,8 @@ export class Connection {
 	#lastWriteStart: number | null = null;
 	#throttleTimer: NodeJS.Timeout | null = null;
 	#keepAliveTimer: NodeJS.Timeout | null = null;
+	/** Watchdog of the write in flight; see #armWriteTimer(). */
+	#writeTimer: NodeJS.Timeout | null = null;
 	#idleWaiters: (() => void)[] = [];
 	/** Set by shutdown() and dispose(); disables throttling and keep-alive. */
 	#stopping = false;
@@ -306,6 +311,7 @@ export class Connection {
 			options.keepAliveMs > 0
 				? Math.max(options.keepAliveMs, options.minIntervalMs)
 				: 0;
+		this.#writeTimeoutMs = options.writeTimeoutMs;
 		this.#onLost = onLost;
 		this.#onFirstWrite = onFirstWrite;
 		// These listeners are never removed: events after release are ignored.
@@ -428,6 +434,7 @@ export class Connection {
 		this.#inFlight = job;
 		this.#lastWriteStart = Date.now();
 		this.#clearTimers();
+		this.#armWriteTimer(job);
 		try {
 			this.#port.write(buildPacket(job.frame), (error) =>
 				this.#onWriteDone(job, error ?? null),
@@ -446,9 +453,11 @@ export class Connection {
 	 * @param error - Write error, if any.
 	 */
 	#onWriteDone(job: Job, error: Error | null): void {
-		// Ignore jobs abandoned by a loss or by a shutdown timeout.
+		// Ignore jobs abandoned by a loss (including the write watchdog) or by
+		// a shutdown timeout.
 		if (this.#inFlight !== job) return;
 		this.#inFlight = null;
+		this.#clearWriteTimer();
 		if (error) {
 			// A failed write means the stream is unusable: treat it as a loss.
 			this.#fail(error, job);
@@ -557,6 +566,30 @@ export class Connection {
 		for (const resolve of waiters) resolve();
 	}
 
+	/**
+	 * Watches the write in flight. A write that neither completes nor fails
+	 * within `writeTimeoutMs` is treated as a loss of the port; its late
+	 * completion is then ignored. Not armed while stopping, where the
+	 * shutdown timeout applies instead.
+	 * @param job - Job being written.
+	 */
+	#armWriteTimer(job: Job): void {
+		if (this.#writeTimeoutMs <= 0 || this.#stopping) return;
+		const timer = setTimeout(() => {
+			this.#writeTimer = null;
+			if (this.#inFlight !== job) return;
+			this.#fail(
+				timeoutError(
+					`Write did not complete within ${this.#writeTimeoutMs} ms`,
+				),
+				job,
+			);
+		}, this.#writeTimeoutMs);
+		// The watchdog alone must not keep the process running.
+		timer.unref();
+		this.#writeTimer = timer;
+	}
+
 	/** Schedules a keep-alive write after the configured idle time. */
 	#armKeepAlive(): void {
 		if (this.#keepAliveMs <= 0 || this.#stopping) return;
@@ -583,7 +616,7 @@ export class Connection {
 		this.#pump();
 	}
 
-	/** Clears the throttle and keep-alive timers. */
+	/** Clears the throttle, keep-alive and write watchdog timers. */
 	#clearTimers(): void {
 		if (this.#throttleTimer) {
 			clearTimeout(this.#throttleTimer);
@@ -592,6 +625,15 @@ export class Connection {
 		if (this.#keepAliveTimer) {
 			clearTimeout(this.#keepAliveTimer);
 			this.#keepAliveTimer = null;
+		}
+		this.#clearWriteTimer();
+	}
+
+	/** Clears the watchdog of the write in flight. */
+	#clearWriteTimer(): void {
+		if (this.#writeTimer) {
+			clearTimeout(this.#writeTimer);
+			this.#writeTimer = null;
 		}
 	}
 }

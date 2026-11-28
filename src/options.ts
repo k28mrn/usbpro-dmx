@@ -4,6 +4,7 @@ import {
 	DEFAULT_RECONNECT_FACTOR,
 	DEFAULT_RECONNECT_INITIAL_DELAY_MS,
 	DEFAULT_RECONNECT_MAX_DELAY_MS,
+	DEFAULT_WRITE_TIMEOUT_MS,
 	MAX_TIMER_DELAY_MS,
 } from "./constants";
 import type { OptionsProps } from "./types";
@@ -32,6 +33,8 @@ export interface ResolvedOptions {
 	minIntervalMs: number;
 	/** Keep-alive interval in milliseconds, `0` when disabled. */
 	keepAliveMs: number;
+	/** Time limit of one write in milliseconds, `0` when disabled. */
+	writeTimeoutMs: number;
 	/** Reconnect settings, or `null` when reconnection is disabled. */
 	reconnect: ResolvedReconnectOptions | null;
 	/** Send an all-zero frame before closing. */
@@ -45,6 +48,7 @@ export const DEFAULT_OPTIONS: Readonly<ResolvedOptions> = Object.freeze({
 	autoOpen: true,
 	minIntervalMs: 0,
 	keepAliveMs: DEFAULT_KEEP_ALIVE_MS,
+	writeTimeoutMs: DEFAULT_WRITE_TIMEOUT_MS,
 	reconnect: null,
 	blackoutOnClose: false,
 });
@@ -227,6 +231,14 @@ export function resolveOptions(
 				isDelay,
 				DELAY_RANGE,
 			) ?? base.keepAliveMs,
+		writeTimeoutMs:
+			readNumber(
+				input,
+				"writeTimeoutMs",
+				"options.writeTimeoutMs",
+				isDelay,
+				DELAY_RANGE,
+			) ?? base.writeTimeoutMs,
 		reconnect:
 			input.reconnect === undefined
 				? base.reconnect

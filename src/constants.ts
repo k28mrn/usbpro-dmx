@@ -36,6 +36,9 @@ export const DEFAULT_CLOSE_TIMEOUT_MS = 1000;
 /** Default interval of keep-alive retransmissions. */
 export const DEFAULT_KEEP_ALIVE_MS = 1000;
 
+/** Default time limit of one write before the port is treated as lost. */
+export const DEFAULT_WRITE_TIMEOUT_MS = 2000;
+
 /** Default delay before the first reconnect attempt. */
 export const DEFAULT_RECONNECT_INITIAL_DELAY_MS = 500;
 

@@ -18,6 +18,7 @@ describe("resolveOptions", () => {
 			autoOpen: true,
 			minIntervalMs: 0,
 			keepAliveMs: 1000,
+			writeTimeoutMs: 2000,
 			reconnect: null,
 			blackoutOnClose: false,
 		});
@@ -29,6 +30,7 @@ describe("resolveOptions", () => {
 		const base = resolveOptions({
 			path: "/dev/a",
 			keepAliveMs: 0,
+			writeTimeoutMs: 500,
 			reconnect: true,
 			blackoutOnClose: true,
 		});
@@ -39,6 +41,7 @@ describe("resolveOptions", () => {
 				autoOpen: undefined,
 				minIntervalMs: undefined,
 				keepAliveMs: undefined,
+				writeTimeoutMs: undefined,
 				reconnect: undefined,
 				blackoutOnClose: undefined,
 			},
@@ -110,6 +113,15 @@ describe("resolveOptions", () => {
 			["keepAliveMs: -1", { keepAliveMs: -1 }, RangeError],
 			["keepAliveMs: NaN", { keepAliveMs: Number.NaN }, RangeError],
 			["keepAliveMs: 2^31", { keepAliveMs: 2 ** 31 }, RangeError],
+			["writeTimeoutMs: -1", { writeTimeoutMs: -1 }, RangeError],
+			["writeTimeoutMs: NaN", { writeTimeoutMs: Number.NaN }, RangeError],
+			[
+				"writeTimeoutMs: Infinity",
+				{ writeTimeoutMs: Number.POSITIVE_INFINITY },
+				RangeError,
+			],
+			["writeTimeoutMs: 2^31", { writeTimeoutMs: 2 ** 31 }, RangeError],
+			["writeTimeoutMs: string", loose({ writeTimeoutMs: "1" }), TypeError],
 			["reconnect: string", loose({ reconnect: "yes" }), TypeError],
 			["reconnect: null", loose({ reconnect: null }), TypeError],
 			["initialDelayMs: 0", { reconnect: { initialDelayMs: 0 } }, RangeError],
@@ -138,6 +150,7 @@ describe("resolveOptions", () => {
 					baudRate: 1,
 					minIntervalMs: 0,
 					keepAliveMs: 0,
+					writeTimeoutMs: 0,
 					reconnect: {
 						initialDelayMs: 1,
 						maxDelayMs: 1,
@@ -149,6 +162,9 @@ describe("resolveOptions", () => {
 			expect(() =>
 				resolveOptions({ reconnect: { maxAttempts: 1 } }),
 			).not.toThrow();
+			expect(
+				resolveOptions({ writeTimeoutMs: 2147483647 }).writeTimeoutMs,
+			).toBe(2147483647);
 		});
 	});
 

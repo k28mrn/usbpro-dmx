@@ -115,6 +115,7 @@ const dmx = new UsbProDMX({
   autoOpen: true,
   minIntervalMs: 0,
   keepAliveMs: 1000,
+  writeTimeoutMs: 2000,
   reconnect: false,
   blackoutOnClose: false,
 });
@@ -127,6 +128,7 @@ const dmx = new UsbProDMX({
 | `autoOpen` | `boolean` | `true` | `path` があれば自動で開きます。 |
 | `minIntervalMs` | `number` | `0` | 書き込みを始める間隔の下限（ms）。`0` で間引きなし。 |
 | `keepAliveMs` | `number` | `1000` | 書き込みがこの時間（ms）なければ最後のフレームを書き直し、抜線を検出します。`0` で無効。 |
+| `writeTimeoutMs` | `number` | `2000` | 書き込みがこの時間（ms）以内に完了も失敗もしなければ、ポートを失ったとみなします。`0` で無効。 |
 | `reconnect` | `boolean \| ReconnectOptions` | `false` | 予期しない切断のあと、同じパスを開き直します。`true` で下の既定値を使います。 |
 | `blackoutOnClose` | `boolean` | `false` | `close({ blackout })` の既定値。 |
 
@@ -142,7 +144,7 @@ const dmx = new UsbProDMX({
 不正な値を渡すと、コンストラクタと `changeOptions()` が `TypeError`（型の誤り）または `RangeError`（範囲外）を同期で投げます。値が `undefined` のキーは無視します。
 
 - `baudRate` は正の整数です。
-- `minIntervalMs` と `keepAliveMs` は 0〜2147483647 の有限の数です。2147483647 は `setTimeout` が受け付ける最大の待ち時間で、`initialDelayMs` と `maxDelayMs` の上限も同じです。
+- `minIntervalMs`、`keepAliveMs`、`writeTimeoutMs` は 0〜2147483647 の有限の数です。2147483647 は `setTimeout` が受け付ける最大の待ち時間で、`initialDelayMs` と `maxDelayMs` の上限も同じです。
 
 ## API
 
@@ -329,7 +331,7 @@ dmx.on("error", (error) => {});
 | `reconnecting` | callback はすぐに `ERR_NOT_OPEN` になりますが、フレームは保持し、再接続後に書き込みます。 |
 | `closed` | `ERR_NOT_OPEN` になります（メッセージは `"Port is not open."`）。 |
 
-- **書き込みの失敗。** 書き込みの失敗はポートの喪失とみなします。書き込み中と書き込み待ちのフレームの callback は `ERR_DISCONNECTED` を受け取り、続いて `disconnected: true` の `close` イベントが出ます。
+- **書き込みの失敗。** 書き込みの失敗と、`writeTimeoutMs` 以内に完了しない書き込みは、ポートの喪失とみなします。書き込み中と書き込み待ちのフレームの callback は `ERR_DISCONNECTED` を受け取り、続いて `disconnected: true` の `close` イベントが出ます。
 
 ## keep-alive と抜線の検出
 
@@ -340,6 +342,7 @@ DMX USB Pro は最後のフレームを自分で出し続けるので、静止�
 - 最初のフレームを送るまでは何も書きません。ライブラリが勝手に 0 を出すことはありません。
 - 間隔は `max(keepAliveMs, minIntervalMs)` です。512ch のフレームを毎秒書いても 518 バイト/秒です。
 - タイマーは `unref()` しているので、プロセスの終了を妨げません。
+- keep-alive を含むすべての書き込みは、`writeTimeoutMs`（既定 2000ms）でも監視します。ドライバによっては、抜線後の書き込みが完了も失敗もしないことがあります。そうした書き込みは `writeTimeoutMs` 後にポートの喪失とみなし、`disconnected: true` の `close` イベントを出します。その `error`（`ERR_DISCONNECTED`）の `cause` は `name` が `"TimeoutError"` の Error（message は `Write did not complete within 2000 ms`）で、serialport のエラーが `cause` になる書き込み失敗と区別できます。止まっていた書き込みがあとで完了しても無視します。close の途中は監視せず、`close()` の `timeoutMs` に任せます。`writeTimeoutMs: 0` で無効になります。
 - `keepAliveMs: 0` で無効になります。その場合、抜線に気づくのは次の `send()` のときです。
 
 ## 自動再接続

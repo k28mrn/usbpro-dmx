@@ -33,7 +33,7 @@ interface Connected {
 
 /**
  * Opens a mock port and wraps it in a Connection.
- * Keep-alive is disabled unless requested.
+ * Keep-alive and the write watchdog are disabled unless requested.
  * @param options - Timing options.
  */
 async function connect(
@@ -43,7 +43,7 @@ async function connect(
 	const lost: UsbProDMXError[] = [];
 	const connection: Connection = new Connection(
 		port,
-		{ minIntervalMs: 0, keepAliveMs: 0, ...options },
+		{ minIntervalMs: 0, keepAliveMs: 0, writeTimeoutMs: 0, ...options },
 		(lostConnection, error) => {
 			expect(lostConnection).toBe(connection);
 			lost.push(error);

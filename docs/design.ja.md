@@ -19,6 +19,7 @@
 | あとから頼んだブラックアウト | 全 0 フレームを積むか判断する時点までに届いた close 要求（changeOptions の内部 close を含む）のどれかが blackout なら行う（OR）。判断後の要求は採用しない | `close(); close({blackout:true})` などで消灯が書かれない事故を防ぐ（ユーザー選択） |
 | 共有した close の失敗 | 実際の close 失敗 1 回につき `error` イベントは最大 1 回。callback にはそれぞれ渡す | 同じ失敗の二重通知を防ぐ（ユーザー選択） |
 | open の上限時間 | 内部定数 `OPEN_TIMEOUT_MS = 5000`。超えたら `ERR_OPEN_FAILED`（cause は `name: "TimeoutError"` の Error）。公開オプションにはしない | OS の open が返らないと `close()` も完了しないため（ユーザー選択） |
+| 書き込みの監視タイマー | 公開オプション `writeTimeoutMs`（既定 2000、0 で無効）。超えたら接続の喪失（`ERR_DISCONNECTED`、cause は `name: "TimeoutError"`）として通常の喪失経路へ | 完了も失敗もしない write で `#inFlight` が残り、keep-alive・send callback・state が止まるのを防ぐ（ユーザー選択） |
 | close のタイムアウト | フラッシュが `timeoutMs` を超えたらポートは強制的に閉じ、`ERR_CLOSE_TIMEOUT` を close の失敗として通知（Promise は resolve） | 消灯が書けなかった可能性を利用者が知れるようにする（ユーザー決定） |
 | 型付きイベント | `extends EventEmitter<UsbProDMXEvents>` | 実行時コード増なし（@types/node 22 で利用可） |
 
@@ -68,6 +69,7 @@ export interface OptionsProps {
 	autoOpen?: boolean;                     // true
 	minIntervalMs?: number;                 // 0
 	keepAliveMs?: number;                   // 1000（0 で無効）
+	writeTimeoutMs?: number;                // 2000（0 で無効）
 	reconnect?: boolean | ReconnectOptions; // false
 	blackoutOnClose?: boolean;              // false
 }
@@ -114,7 +116,7 @@ export declare class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 ### オプション検証（`src/options.ts`）
 - `undefined` のキーは未指定扱い。`changeOptions` は現在値へマージ（`reconnect` は丸ごと置換）
 - 不正値は `TypeError` / `RangeError` を同期 throw（SerialPort コンストラクタの throw 経路を塞ぐ）
-  - path: string / baudRate: 正の整数 / minIntervalMs・keepAliveMs: 0 以上の有限数 / initialDelayMs: ≥1 / maxDelayMs: ≥initialDelayMs / factor: ≥1 / maxAttempts: ≥1 の整数 or Infinity
+  - path: string / baudRate: 正の整数 / minIntervalMs・keepAliveMs・writeTimeoutMs: 0〜2147483647 の有限数 / initialDelayMs: ≥1 / maxDelayMs: ≥initialDelayMs / factor: ≥1 / maxAttempts: ≥1 の整数 or Infinity
 
 ### メソッド・イベントの契約
 | メソッド | 完了 | 失敗 |
@@ -272,7 +274,7 @@ async #runClose(blackout, timeoutMs, finish): Promise<Error | null> {
 ```ts
 type Job = { frame: Uint8Array; callbacks: SendCallback[] };
 #inFlight: Job | null; #pending: Job | null; #lastSent: Uint8Array | null;
-#lastWriteStart = 0; #throttleTimer; #keepAliveTimer; #stopping = false; #lost = false; lostError?: Error;
+#lastWriteStart = 0; #throttleTimer; #keepAliveTimer; #writeTimer; #stopping = false; #lost = false; lostError?: Error;
 
 get latestFrame() { return this.#pending?.frame ?? this.#inFlight?.frame ?? this.#lastSent; } // 喪失後は #restore
 
@@ -287,11 +289,12 @@ submit(frame, callbacks) {
 	if (wait > 0) { this.#throttleTimer ??= setTimeout(() => { this.#throttleTimer = null; this.#pump(); }, wait); return; }
 	const job = this.#pending; this.#pending = null; this.#inFlight = job;
 	this.#lastWriteStart = Date.now(); clearTimeout(this.#keepAliveTimer);
+	this.#armWriteTimer(job);                       // writeTimeoutMs 後も #inFlight === job なら #fail(TimeoutError, job)
 	this.#port.write(buildPacket(job.frame), (err) => this.#onWriteDone(job, err));
 }
 #onWriteDone(job, err) {
-	if (this.#lost) return;
-	this.#inFlight = null;
+	if (this.#inFlight !== job) return;            // 喪失（監視タイマー含む）・shutdown タイムアウトで捨てた job の遅い完了は無視
+	this.#inFlight = null; clearTimeout(this.#writeTimer);
 	if (err) return this.#fail(err, job);
 	this.#lastSent = job.frame;
 	this.#armKeepAlive();
@@ -349,8 +352,17 @@ async #flush() {                                      // shutdown は options.bl
 - ユーザーの同一データ send は従来どおり `noChange`。内部再送は send 結果にも差分基準にも影響しない
 - 最初のフレーム送信前は何も書かない（勝手にゼロを出さない）
 - keep-alive の write 失敗 → 通常の喪失経路（`close {disconnected:true}`）。静止中の抜線検出は約 `keepAliveMs`
-- keep-alive タイマーのみ `unref()`
+- keep-alive タイマーは `unref()`（書き込みの監視タイマーと再接続の安定判定タイマーも同様）
 - `resume()` による読み出しはしない（未検証経路を増やさない）
+
+### 書き込みの監視タイマー（`writeTimeoutMs`）
+- 既定 2000、0 で無効。検証はほかのタイマー系と同じ（0〜2^31−1 の有限数）
+- write 開始時に張り、完了・失敗で解除。ユーザーの書き込みでも keep-alive の書き込みでも、`writeTimeoutMs` 以内に完了しなければ `#fail(cause, job)` で通常の喪失経路（`close {disconnected:true}`、再接続有効なら reconnecting）
+- cause は `name: "TimeoutError"`、message `Write did not complete within <n> ms` の Error。実機確認スクリプトはこの `name` で「書き込みエラーによる検出」と「監視タイマーによる検出」を区別するので、形を変えない
+- 喪失を宣言した後でハングしていた write が返っても無視（`#inFlight !== job`）
+- shutdown（close）中は張らず、張っていれば解除する。close の `timeoutMs` に任せる
+- 喪失後の `dispose()` は write が残ったままの `port.close` になり得るが、`closePort` の既存の上限（2 秒）で打ち切る
+- タイマーは `unref()`（監視だけでプロセスを生かさない）
 
 ## A5. 自動再接続
 - 既定無効。`reconnect: true` で既定値、オブジェクトで個別指定
@@ -581,7 +593,7 @@ class SerialPort extends actual.SerialPortMock {
 
 ### packet / options
 - P1 512ch → 518 byte、先頭 `7e 06 01 02 00`、末尾 `e7` / P2 24ch → 30 byte、長さ `19 00` / P3 1・15・23 → 24 に 0 埋め、24・100・512 はそのまま、戻り値はコピー / P4 `frameEquals` が埋め込み込みで一致判定、長さ違い・先頭末尾 1 byte 違いを検出 / P5 入力判定（Uint8Array・Buffer 可、number[]・Uint8ClampedArray・長さ 0・513 不可）
-- O1 既定値 / O2 undefined は上書きしない / O3 reconnect の true・オブジェクト・false / O4 不正値は同期 throw（表駆動）/ O5 changeOptions のマージ
+- O1 既定値（`writeTimeoutMs: 2000` を含む）/ O2 undefined は上書きしない / O3 reconnect の true・オブジェクト・false / O4 不正値は同期 throw（表駆動、`writeTimeoutMs` を含む）/ O5 changeOptions のマージ
 
 ### lifecycle
 - L1 自動 open で state が同期で opening、`open {reconnected:false}` 1 回
@@ -627,6 +639,12 @@ class SerialPort extends actual.SerialPortMock {
 
 ### keep-alive（fake timers）
 - K1 送信後 3.5 秒で同じパケットを 3 回再送 / K2 その間のユーザー send（同一）は noChange / K3 500ms ごとに変化を送れば再送なし / K4 `keepAliveMs: 0` で再送なし / K5 未送信なら何も書かない / K6 再送失敗で `close {disconnected:true}`、`error` なし / K7 close 後タイマー残らない / K8 ユーザー callback を呼ばない
+
+### 書き込みの監視タイマー（fake timers）
+- W1 `hangWrite` で 2000ms 後に `close {disconnected:true, willReconnect:false}`、error の cause は TimeoutError、send callback は `ERR_DISCONNECTED`、ポート・タイマーが残らない
+- W2 keep-alive の書き込みも監視する / W3 再接続有効なら reconnecting を経て復帰し、最新フレームを書く（`writeTimeoutMs: 500`）
+- W4 監視タイマー後に遅れて完了した write（`writeDelayMs: 3000`）は無視、callback は 1 回だけ
+- W5 `writeTimeoutMs: 0` で無効（タイマーなし、close は `ERR_CLOSE_TIMEOUT`）/ W6 close 中は監視せず close の `timeoutMs` に任せる
 
 ### 切断・再接続（fake timers）
 - R1 再接続無効で write 失敗 → callback `ERR_DISCONNECTED`、`close` 1 回、`error` なし。`open()` で開き直して同一データが送れる

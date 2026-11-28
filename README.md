@@ -116,6 +116,7 @@ const dmx = new UsbProDMX({
   autoOpen: true,
   minIntervalMs: 0,
   keepAliveMs: 1000,
+  writeTimeoutMs: 2000,
   reconnect: false,
   blackoutOnClose: false,
 });
@@ -128,6 +129,7 @@ const dmx = new UsbProDMX({
 | `autoOpen` | `boolean` | `true` | Open the port automatically when `path` is set. |
 | `minIntervalMs` | `number` | `0` | Minimum time between the starts of two writes, in ms. `0` disables throttling. |
 | `keepAliveMs` | `number` | `1000` | Rewrite the last frame after this many ms without writes, to detect unplugging. `0` disables it. |
+| `writeTimeoutMs` | `number` | `2000` | Treat the port as lost when a write neither completes nor fails within this many ms. `0` disables it. |
 | `reconnect` | `boolean \| ReconnectOptions` | `false` | Reopen the same path after an unexpected disconnection. `true` uses the defaults below. |
 | `blackoutOnClose` | `boolean` | `false` | Default of `close({ blackout })`. |
 
@@ -143,7 +145,7 @@ const dmx = new UsbProDMX({
 Invalid values throw a `TypeError` (wrong type) or a `RangeError` (out of range) synchronously from the constructor and from `changeOptions()`. Keys set to `undefined` are ignored.
 
 - `baudRate` must be a positive integer.
-- `minIntervalMs` and `keepAliveMs` must be finite numbers from 0 to 2147483647, the largest delay that `setTimeout` accepts. The same upper bound applies to `initialDelayMs` and `maxDelayMs`.
+- `minIntervalMs`, `keepAliveMs` and `writeTimeoutMs` must be finite numbers from 0 to 2147483647, the largest delay that `setTimeout` accepts. The same upper bound applies to `initialDelayMs` and `maxDelayMs`.
 
 ## API
 
@@ -330,7 +332,7 @@ Unplugging is an expected event in a live setup, so it is reported by `close` on
 | `reconnecting` | The callback fails with `ERR_NOT_OPEN` right away, but the frame is kept and written after reconnecting. |
 | `closed` | Fails with `ERR_NOT_OPEN` (message `"Port is not open."`). |
 
-- **Write failures.** A failed write means the port is lost. The callbacks of the frames being written and waiting receive `ERR_DISCONNECTED`, and a `close` event with `disconnected: true` follows.
+- **Write failures.** A failed write, or a write that does not complete within `writeTimeoutMs`, means the port is lost. The callbacks of the frames being written and waiting receive `ERR_DISCONNECTED`, and a `close` event with `disconnected: true` follows.
 
 ## Keep-alive and disconnect detection
 
@@ -341,6 +343,7 @@ The DMX USB Pro keeps outputting the last frame by itself, so a static scene pro
 - Nothing is written before the first frame. The library never sends zeros on its own.
 - The interval is `max(keepAliveMs, minIntervalMs)`. A 512-channel frame every second is 518 bytes per second.
 - The timer is unref'd, so it does not keep the process alive.
+- Every write, including keep-alive writes, is also watched by `writeTimeoutMs` (default 2000 ms). Some drivers neither complete nor fail a write after unplugging. Such a write is treated as a loss after `writeTimeoutMs`: `close` is emitted with `disconnected: true`, and its `error` (`ERR_DISCONNECTED`) has a `cause` whose `name` is `"TimeoutError"` (message `Write did not complete within 2000 ms`), unlike a failed write, whose `cause` is the error from serialport. If the hung write completes later, it is ignored. While closing, the watchdog is off and the `timeoutMs` of `close()` applies instead. `writeTimeoutMs: 0` disables it.
 - `keepAliveMs: 0` disables it. Unplugging is then noticed only by the next `send()`.
 
 ## Auto reconnect

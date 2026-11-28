@@ -55,6 +55,16 @@ export interface OptionsProps {
 	 */
 	keepAliveMs?: number;
 	/**
+	 * Time limit of one write, in milliseconds. A write (including a
+	 * keep-alive write) that neither completes nor fails within this time is
+	 * treated as a loss of the port: `close` is emitted with
+	 * `disconnected: true` and an `ERR_DISCONNECTED` error whose `cause` is an
+	 * Error named `"TimeoutError"`. Not applied while closing, where the
+	 * `timeoutMs` of `close()` applies instead. `0` disables it.
+	 * Default: `2000`.
+	 */
+	writeTimeoutMs?: number;
+	/**
 	 * Reopen the same path after an unexpected disconnection. `true` uses the
 	 * default backoff, an object customizes it. Default: `false`.
 	 */

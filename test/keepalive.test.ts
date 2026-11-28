@@ -5,6 +5,7 @@ import {
 	createDmx,
 	frame,
 	framesOf,
+	openPorts,
 	recorder,
 	send,
 	settle,
@@ -93,5 +94,127 @@ describe("keep-alive", () => {
 		dmx.send({ data: frame(7), callback: sent.callback });
 		await tick(3500);
 		expect(sent.calls).toHaveLength(1);
+	});
+});
+
+describe("write watchdog", () => {
+	/** Expected `cause` of a loss detected by the watchdog. */
+	const watchdogCause = (ms: number) => ({
+		name: "TimeoutError",
+		message: `Write did not complete within ${ms} ms`,
+	});
+
+	it("W1: treats a write that does not complete in 2 s as a loss", async () => {
+		const { dmx, log } = createDmx({ keepAliveMs: 0 });
+		await tick(0);
+		control.hangWrite = true;
+		const sent = send(dmx, frame(1));
+		await tick(1999);
+		expect(dmx.state).toBe(PortState.open);
+		expect(sent.calls).toEqual([]);
+		await tick(1);
+		expect(dmx.state).toBe(PortState.closed);
+		expect(log.names).toEqual(["open", "close"]);
+		expect(log.of("close")[0]).toMatchObject({
+			disconnected: true,
+			willReconnect: false,
+			error: {
+				code: ErrorCode.disconnected,
+				cause: watchdogCause(2000),
+			},
+		});
+		expect(sent.calls).toHaveLength(1);
+		expect(sent.calls[0]?.error).toMatchObject({
+			code: ErrorCode.disconnected,
+		});
+		await tick(0);
+		expect(openPorts()).toEqual([]);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("W2: also watches keep-alive writes", async () => {
+		const { dmx, log } = createDmx({ keepAliveMs: 1000 });
+		send(dmx, frame(1));
+		await tick(0);
+		control.hangWrite = true;
+		await tick(1000 + 1999);
+		expect(dmx.state).toBe(PortState.open);
+		await tick(1);
+		expect(log.of("close")[0]).toMatchObject({
+			disconnected: true,
+			error: { cause: watchdogCause(2000) },
+		});
+	});
+
+	it("W3: reconnects after a hung write when reconnect is enabled", async () => {
+		const { dmx, log } = createDmx({
+			keepAliveMs: 0,
+			writeTimeoutMs: 500,
+			reconnect: true,
+		});
+		await tick(0);
+		control.hangWrite = true;
+		send(dmx, frame(1));
+		await tick(500);
+		expect(dmx.state).toBe(PortState.reconnecting);
+		expect(log.of("close")[0]).toMatchObject({
+			disconnected: true,
+			willReconnect: true,
+			error: { cause: watchdogCause(500) },
+		});
+		control.hangWrite = false;
+		await tick(500);
+		expect(dmx.state).toBe(PortState.open);
+		expect(log.of("open")[1]).toEqual({ reconnected: true });
+		expect(framesOf(1)).toEqual([frame(1)]);
+	});
+
+	it("W4: ignores a write that completes after the watchdog fired", async () => {
+		const { dmx, log } = createDmx({ keepAliveMs: 0 });
+		await tick(0);
+		control.writeDelayMs = 3000;
+		const sent = send(dmx, frame(1));
+		await tick(2000);
+		expect(log.names).toEqual(["open", "close"]);
+		await tick(1000);
+		await tick(0);
+		expect(sent.calls).toHaveLength(1);
+		expect(sent.calls[0]?.error).toMatchObject({
+			code: ErrorCode.disconnected,
+		});
+		expect(log.names).toEqual(["open", "close"]);
+		expect(dmx.state).toBe(PortState.closed);
+	});
+
+	it("W5: writeTimeoutMs 0 disables the watchdog", async () => {
+		const { dmx, log } = createDmx({ keepAliveMs: 0, writeTimeoutMs: 0 });
+		await tick(0);
+		control.hangWrite = true;
+		send(dmx, frame(1));
+		await tick(10000);
+		expect(dmx.state).toBe(PortState.open);
+		expect(vi.getTimerCount()).toBe(0);
+		const calls: (Error | null | undefined)[] = [];
+		await settle(dmx.close((error) => calls.push(error)));
+		expect(calls[0]).toMatchObject({ code: ErrorCode.closeTimeout });
+		expect(log.names).toEqual(["open", "close"]);
+	});
+
+	it("W6: leaves a hung write to the close timeout while closing", async () => {
+		const { dmx, log } = createDmx({ keepAliveMs: 0, writeTimeoutMs: 100 });
+		await tick(0);
+		control.hangWrite = true;
+		send(dmx, frame(1));
+		const calls: (Error | null | undefined)[] = [];
+		void dmx.close({ timeoutMs: 300 }, (error) => calls.push(error));
+		await tick(299);
+		expect(dmx.state).toBe(PortState.closing);
+		await tick(1);
+		await tick(0);
+		expect(calls[0]).toMatchObject({ code: ErrorCode.closeTimeout });
+		expect(log.of("close")).toEqual([
+			{ disconnected: false, willReconnect: false },
+		]);
+		expect(vi.getTimerCount()).toBe(0);
 	});
 });
