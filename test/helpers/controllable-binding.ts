@@ -15,6 +15,8 @@ export interface Control {
 	failOpen: Error | null;
 	/** When set, every write fails with this error (the device was unplugged). */
 	failWrite: Error | null;
+	/** Delay of every write, in milliseconds. */
+	writeDelayMs: number;
 	/** When true, writes never complete. */
 	hangWrite: boolean;
 	/** When set, every close fails with this error and the port stays open. */
@@ -34,6 +36,7 @@ function createControl(): Control {
 		closeDelayMs: 0,
 		failOpen: null,
 		failWrite: null,
+		writeDelayMs: 0,
 		hangWrite: false,
 		failClose: null,
 		ports: [],
@@ -98,6 +101,7 @@ export const ControllableBinding: MockBindingInterface = {
 		port.write = async (buffer) => {
 			control.log.push(`write:${path}`);
 			if (control.hangWrite) return new Promise<void>(() => {});
+			if (control.writeDelayMs > 0) await delay(control.writeDelayMs);
 			if (control.failWrite) throw control.failWrite;
 			return write(buffer);
 		};

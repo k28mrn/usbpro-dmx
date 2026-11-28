@@ -260,6 +260,11 @@ export class Connection {
 	#lostError: UsbProDMXError | undefined;
 	/** Set after the first successful write. */
 	#written = false;
+	/**
+	 * Set when any close request asked for a blackout. Read once, when
+	 * shutdown() decides whether to write the all-zero frame.
+	 */
+	#blackoutRequested = false;
 
 	/**
 	 * Takes ownership of an open port.
@@ -317,8 +322,20 @@ export class Connection {
 	}
 
 	/**
+	 * Asks for a blackout when this connection is shut down. Effective until
+	 * shutdown() decides whether to write the all-zero frame (after the
+	 * pending frames are written); later requests are ignored.
+	 */
+	requestBlackout(): void {
+		this.#blackoutRequested = true;
+	}
+
+	/**
 	 * Writes all accepted frames (and a blackout frame when requested), waits
 	 * for the driver to drain and closes the port. Never rejects.
+	 *
+	 * The blackout is written when `options.blackout` is true or
+	 * `requestBlackout()` was called before the decision point.
 	 *
 	 * When flushing exceeds `timeoutMs`, the outstanding callbacks receive
 	 * `ERR_CANCELED`, the port is closed anyway and the result is
@@ -330,12 +347,10 @@ export class Connection {
 	async shutdown(options: ShutdownOptions): Promise<Error | null> {
 		this.#stopping = true;
 		this.#clearTimers();
+		if (options.blackout) this.#blackoutRequested = true;
 		let timedOut = false;
 		if (!this.#lost && !this.#released) {
-			const finished = await withTimeout(
-				this.#flush(options.blackout),
-				options.timeoutMs,
-			);
+			const finished = await withTimeout(this.#flush(), options.timeoutMs);
 			if (!finished) {
 				timedOut = true;
 				this.#abandon(
@@ -467,16 +482,16 @@ export class Connection {
 	}
 
 	/**
-	 * Writes the outstanding frames, then the blackout frame, then drains.
-	 * Steps after a loss or a timeout are skipped.
-	 * @param blackout - Write an all-zero frame at the end.
+	 * Writes the outstanding frames, then the blackout frame when requested,
+	 * then drains. Steps after a loss or a timeout are skipped.
 	 */
-	async #flush(blackout: boolean): Promise<void> {
+	async #flush(): Promise<void> {
 		// The throttle is ignored while stopping, so this writes immediately.
 		this.#pump();
 		await this.#idle();
 		if (this.#lost || this.#released) return;
-		if (blackout && !isAllZero(this.#lastSent)) {
+		// Decision point: requests that arrive from now on are not adopted.
+		if (this.#blackoutRequested && !isAllZero(this.#lastSent)) {
 			this.#pending = {
 				frame: new Uint8Array(this.#lastSent?.length ?? MAX_CHANNELS),
 				callbacks: [],

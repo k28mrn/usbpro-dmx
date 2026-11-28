@@ -224,6 +224,148 @@ describe("blackout", () => {
 	});
 });
 
+describe("blackout requested by a later close", () => {
+	/**
+	 * Opens an instance and writes frame(1).
+	 * @param blackoutOnClose - Value of the option.
+	 */
+	async function openWithFrame(blackoutOnClose = false) {
+		const created = await openDmx(blackoutOnClose);
+		send(created.dmx, frame(1));
+		await tick(0);
+		return created;
+	}
+
+	it("B11: close(); close({ blackout: true }) blacks out", async () => {
+		const { dmx, log } = await openWithFrame();
+		const first = dmx.close();
+		const second = dmx.close({ blackout: true });
+		await settle(Promise.all([first, second]));
+		expect(framesOf(0)).toEqual([frame(1), frame(0)]);
+		expect(log.names).toEqual(["open", "close"]);
+	});
+
+	it("B11: changeOptions(); close({ blackout: true }) blacks out", async () => {
+		const { dmx, log } = await openWithFrame();
+		const changing = dmx.changeOptions({ path: PATH_B });
+		const closing = dmx.close({ blackout: true });
+		await settle(Promise.all([changing, closing]));
+		expect(framesAt(PATH)).toEqual([frame(1), frame(0)]);
+		expect(control.ports).toHaveLength(1);
+		expect(dmx.state).toBe(PortState.closed);
+		expect(log.names).toEqual(["open", "close"]);
+	});
+
+	it("B11: close(); open(); close({ blackout: true }) blacks out", async () => {
+		const { dmx, log } = await openWithFrame();
+		void dmx.close();
+		const opening = dmx.open().catch((error: unknown) => error);
+		const closing = dmx.close({ blackout: true });
+		await settle(closing);
+		expect(await opening).toMatchObject({ code: ErrorCode.canceled });
+		expect(framesOf(0)).toEqual([frame(1), frame(0)]);
+		expect(control.ports).toHaveLength(1);
+		expect(log.names).toEqual(["open", "close"]);
+	});
+
+	it("B11: the old blackoutOnClose of changeOptions() is ORed as well", async () => {
+		const { dmx } = await openWithFrame(true);
+		void dmx.close({ blackout: false });
+		await settle(dmx.changeOptions({ path: PATH_B }));
+		expect(framesAt(PATH)).toEqual([frame(1), frame(0)]);
+		expect(openPorts()).toEqual([PATH_B]);
+	});
+
+	it("B11: a request while the frames are still being written is adopted", async () => {
+		const { dmx } = await openDmx();
+		control.writeDelayMs = 20;
+		send(dmx, frame(1));
+		const closing = dmx.close();
+		await tick(10);
+		expect(dmx.state).toBe(PortState.closing);
+		void dmx.close({ blackout: true });
+		await settle(closing);
+		expect(framesOf(0)).toEqual([frame(1), frame(0)]);
+	});
+
+	it("B11: a request after the decision point is not adopted", async () => {
+		const { dmx } = await openWithFrame();
+		control.closeDelayMs = 50;
+		const closing = dmx.close();
+		await tick(10);
+		// The frames are written and the OS close is in progress.
+		expect(control.log.at(-1)).toBe(`close:${PATH}`);
+		void dmx.close({ blackout: true });
+		await settle(closing);
+		expect(framesOf(0)).toEqual([frame(1)]);
+	});
+
+	it("B11: a request that cancels an open does not black out a later port", async () => {
+		const { dmx } = await openWithFrame();
+		await settle(dmx.close());
+		const opening = dmx.open().catch((error: unknown) => error);
+		void dmx.close({ blackout: true });
+		await settle(opening);
+		await settle(dmx.open());
+		send(dmx, frame(2));
+		await tick(0);
+		await settle(dmx.close());
+		expect(framesOf(0)).toEqual([frame(1)]);
+		expect(framesOf(1)).toEqual([frame(2)]);
+	});
+});
+
+describe("close failures shared by several requests", () => {
+	/** Makes OS closes fail and returns a function that releases the port. */
+	function failCloses(): () => Promise<void> {
+		control.failClose = new Error("EIO");
+		return async () => {
+			control.failClose = null;
+			for (const port of control.ports) {
+				if (port.isOpen) await port.close();
+			}
+		};
+	}
+
+	it("B12: two close() calls without a callback emit error once", async () => {
+		const { dmx, log } = await openDmx();
+		const release = failCloses();
+		await settle(Promise.all([dmx.close(), dmx.close()]));
+		expect(log.errors).toHaveLength(1);
+		expect(log.errors[0]).toMatchObject({ code: ErrorCode.closeFailed });
+		await release();
+	});
+
+	it("B12: changeOptions({ autoOpen: false }) and close() emit error once", async () => {
+		const { dmx, log } = await openDmx();
+		const release = failCloses();
+		await settle(
+			Promise.all([dmx.changeOptions({ autoOpen: false }), dmx.close()]),
+		);
+		expect(log.errors).toHaveLength(1);
+		expect(log.errors[0]).toMatchObject({ code: ErrorCode.closeFailed });
+		await release();
+	});
+
+	it("B12: every callback receives the error", async () => {
+		const { dmx, log } = await openDmx();
+		const release = failCloses();
+		const calls: (Error | null | undefined)[] = [];
+		await settle(
+			Promise.all([
+				dmx.close((error) => calls.push(error)),
+				dmx.close((error) => calls.push(error)),
+				dmx.close(),
+			]),
+		);
+		expect(calls).toHaveLength(2);
+		expect(calls[0]).toMatchObject({ code: ErrorCode.closeFailed });
+		expect(calls[1]).toBe(calls[0]);
+		expect(log.errors).toEqual([calls[0]]);
+		await release();
+	});
+});
+
 describe("close arguments", () => {
 	it("B9: accepts close(callback)", async () => {
 		const { dmx } = await openDmx(true);

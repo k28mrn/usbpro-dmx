@@ -209,13 +209,13 @@ type CloseCallback = (error?: Error | null) => void;
 
 Writes the frames that were already accepted, optionally writes an all-zero frame, waits for the driver buffer to drain, and closes the port.
 
-- The promise always resolves; it never rejects. The callback receives `null` on success and the error on failure. Without a callback, a failure is emitted as an `error` event.
+- The promise always resolves; it never rejects. The callback receives `null` on success and the error on failure. Without a callback, a failure is emitted as an `error` event. When several calls share one close, every callback receives the error, but the `error` event is emitted at most once per failure.
 - `blackout`: write an all-zero frame before closing. Default: the `blackoutOnClose` option.
 - `timeoutMs`: upper bound for writing, blackout and draining, in ms (default `1000`). When it is exceeded, the remaining `send()` callbacks receive `ERR_CANCELED`, the port is closed anyway, and the close is reported as failed with `ERR_CLOSE_TIMEOUT` (the promise still resolves). If the OS close fails as well, that `ERR_CLOSE_FAILED` error is the `cause`. Values that are not finite numbers of 0 or more are ignored, and values above 2147483647 are capped.
 - If the operating system does not finish closing the port within 2 seconds, the close completes with `ERR_CLOSE_FAILED`.
 - While opening: cancels the open. No `open` or `close` event is emitted, and a pending `open()` rejects with `ERR_CANCELED`.
 - While reconnecting: stops reconnecting. No additional `close` event is emitted (it was emitted at the disconnection).
-- Already closing: waits for the same close (the new `options` are ignored).
+- Already closing: waits for the same close. `blackout: true` is still adopted (see [Closing and blackout](#closing-and-blackout)); `timeoutMs` of the later call is ignored.
 - Already closed: resolves immediately.
 - After the promise resolves, no timers remain and the same path can be opened again right away.
 
@@ -394,6 +394,7 @@ await dmx.close({ blackout: true });
 - The all-zero frame has as many channels as the last frame (512 if nothing was sent). It is skipped when the last frame is already all zero.
 - A blackout is written only when the port is open, not while opening or reconnecting.
 - `blackoutOnClose: true` makes it the default for `close()`. `close({ blackout: false })` overrides it. `changeOptions()` follows the previous `blackoutOnClose`.
+- A blackout asked for by a later call is adopted too: if any close request (including the close inside `changeOptions()`) asks for a blackout before the port decides whether to write the all-zero frame, it is written. So `close(); close({ blackout: true })`, `changeOptions(); close({ blackout: true })` and `close(); open(); close({ blackout: true })` all black out. The decision is made right after the accepted frames have been written; requests that arrive later are not adopted.
 - A `send()` right before `close()` is not lost: `close()` writes the frames already accepted first.
 
 The library does not install process exit hooks. Black out before the process exits:

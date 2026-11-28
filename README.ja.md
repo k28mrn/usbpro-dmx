@@ -208,13 +208,13 @@ type CloseCallback = (error?: Error | null) => void;
 
 受け付け済みのフレームを書き切り、必要なら全 0 のフレームを書き、ドライバのバッファが空になるのを待ってからポートを閉じます。
 
-- Promise は必ず resolve し、reject しません。callback は成功で `null`、失敗でそのエラーを受け取ります。callback がないときの失敗は `error` イベントで通知します。
+- Promise は必ず resolve し、reject しません。callback は成功で `null`、失敗でそのエラーを受け取ります。callback がないときの失敗は `error` イベントで通知します。1 つの close を複数の呼び出しで共有した場合、callback はそれぞれエラーを受け取りますが、`error` イベントは 1 回の失敗につき最大 1 回です。
 - `blackout`: 閉じる前に全 0 のフレームを書きます。既定値は `blackoutOnClose` オプションです。
 - `timeoutMs`: 書き切り・ブラックアウト・drain 全体の上限（ms、既定 `1000`）。超えると、残っている `send()` の callback は `ERR_CANCELED` を受け取り、ポートはそのまま閉じ、close は `ERR_CLOSE_TIMEOUT` の失敗として通知します（Promise は resolve します）。続く OS の close も失敗した場合は、その `ERR_CLOSE_FAILED` が `cause` に入ります。0 以上の有限の数でない値は無視し、2147483647 を超える値は 2147483647 に丸めます。
 - OS がポートを 2 秒以内に閉じ終えなければ、`ERR_CLOSE_FAILED` で完了します。
 - 開いている途中: open を取り消します。`open` / `close` イベントは出さず、待っている `open()` は `ERR_CANCELED` で reject します。
 - 再接続中: 再接続を止めます。`close` イベントは切断時に出しているので、もう一度は出しません。
-- 閉じている途中: 進行中の close の完了を待ちます（あとから渡した `options` は無視します）。
+- 閉じている途中: 進行中の close の完了を待ちます。`blackout: true` は採用します（[close とブラックアウト](#close-とブラックアウト)を参照）。あとから渡した `timeoutMs` は無視します。
 - 閉じているとき: すぐに resolve します。
 - resolve した時点でタイマーは残っておらず、同じパスをすぐに開き直せます。
 
@@ -393,6 +393,7 @@ await dmx.close({ blackout: true });
 - 全 0 のフレームの ch 数は、直前のフレームと同じです（まだ送っていなければ 512）。直前のフレームがすでに全 0 なら書きません。
 - ブラックアウトは open 中だけ行います。開いている途中や再接続中には行いません。
 - `blackoutOnClose: true` で `close()` の既定になります。`close({ blackout: false })` で打ち消せます。`changeOptions()` は変更前の `blackoutOnClose` に従います。
+- あとから頼んだブラックアウトも採用します。全 0 のフレームを書くかどうかを決める前に、close の要求（`changeOptions()` の中の close も含む）のどれか 1 つでもブラックアウトを指定していれば書きます。`close(); close({ blackout: true })`、`changeOptions(); close({ blackout: true })`、`close(); open(); close({ blackout: true })` はどれもブラックアウトします。決めるのは受け付け済みのフレームを書き切った直後で、それより後に届いた要求は採用しません。
 - `close()` の直前に `send()` したフレームも失われません。`close()` は受け付け済みのフレームを先に書き切ります。
 
 ライブラリはプロセス終了時のフックを持ちません。終了する前にブラックアウトしてください。

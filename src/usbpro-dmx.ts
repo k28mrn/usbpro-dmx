@@ -194,6 +194,8 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	#route: Route = "reject";
 	/** Open connection; non-null only in the open state. */
 	#conn: Connection | null = null;
+	/** Connection being shut down by #runClose(). */
+	#closingConn: Connection | null = null;
 	#held: Held | null = null;
 	/** Incremented by close() and changeOptions() to cancel older operations. */
 	#epoch = 0;
@@ -213,6 +215,11 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	 * the open state.
 	 */
 	#probation: Probation | null = null;
+	/**
+	 * Close errors already emitted with the `error` event. A close shared by
+	 * several calls without a callback is reported only once.
+	 */
+	#emittedCloseErrors = new WeakSet<Error>();
 
 	/**
 	 * Creates a controller. When `path` is set and `autoOpen` is not false,
@@ -299,10 +306,12 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 		this.#dropHeld(canceledError("close() was called before the port opened."));
 		this.#stopReconnect(canceledError("close() stopped the reconnection."));
 		this.#endProbation();
+		if (request.blackout) this.#requestBlackout();
 		this.#route = "reject";
 		let result: Promise<Error | null>;
 		if (this.#queued === "close" && this.#closeP) {
-			// Share the close in progress; the options of this call are ignored.
+			// Share the close in progress. Its blackout was requested above;
+			// timeoutMs of this call is ignored.
 			result = this.#closeP;
 		} else if (this.#pendingOps === 0 && this.#state === PortState.closed) {
 			result = Promise.resolve(null);
@@ -339,6 +348,7 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 			canceledError("changeOptions() stopped the reconnection."),
 		);
 		this.#endProbation();
+		if (blackout) this.#requestBlackout();
 		const reopen = next.autoOpen && next.path !== "";
 		this.#route = reopen ? "hold" : "reject";
 		if (this.#state !== PortState.closed) {
@@ -352,7 +362,7 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 			reopen ? null : "close",
 		);
 		const closed = closing.then((error) => {
-			if (error) this.#emitSafe("error", error);
+			if (error) this.#emitCloseError(error);
 		});
 		if (!reopen) {
 			this.#closeP = closing;
@@ -523,7 +533,9 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 		let error: Error | null = null;
 		if (conn) {
 			this.#state = PortState.closing;
+			this.#closingConn = conn;
 			error = await conn.shutdown({ blackout, timeoutMs });
+			this.#closingConn = null;
 		}
 		if (this.#state === PortState.closing) this.#state = PortState.closed;
 		finish();
@@ -749,8 +761,27 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 				rethrowAsync(thrown);
 			}
 		} else if (error) {
-			this.#emitSafe("error", error);
+			this.#emitCloseError(error);
 		}
+	}
+
+	/**
+	 * Emits a close error with the `error` event, at most once per error.
+	 * @param error - Close error, possibly shared by several requests.
+	 */
+	#emitCloseError(error: Error): void {
+		if (this.#emittedCloseErrors.has(error)) return;
+		this.#emittedCloseErrors.add(error);
+		this.#emitSafe("error", error);
+	}
+
+	/**
+	 * Asks the connection that the pending close will shut down for a
+	 * blackout. Only the open connection, or the one being shut down, can be
+	 * blacked out; a request after its decision point has no effect.
+	 */
+	#requestBlackout(): void {
+		(this.#conn ?? this.#closingConn)?.requestBlackout();
 	}
 
 	/**

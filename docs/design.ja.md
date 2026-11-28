@@ -16,6 +16,8 @@
 | callback | 常に非同期（queueMicrotask） | 再入による状態破壊を防ぐ |
 | 抜線の通知 | `close` イベントのみ（`error` は出さない） | 抜線は通常運用の事象。`error` はリスナーなしでプロセスが落ちる |
 | close() | 最後に受理したフレームを書き切ってから閉じる | 「消灯フレーム → close」が合流で捨てられる事故を防ぐ |
+| あとから頼んだブラックアウト | 全 0 フレームを積むか判断する時点までに届いた close 要求（changeOptions の内部 close を含む）のどれかが blackout なら行う（OR）。判断後の要求は採用しない | `close(); close({blackout:true})` などで消灯が書かれない事故を防ぐ（ユーザー選択） |
+| 共有した close の失敗 | 実際の close 失敗 1 回につき `error` イベントは最大 1 回。callback にはそれぞれ渡す | 同じ失敗の二重通知を防ぐ（ユーザー選択） |
 | close のタイムアウト | フラッシュが `timeoutMs` を超えたらポートは強制的に閉じ、`ERR_CLOSE_TIMEOUT` を close の失敗として通知（Promise は resolve） | 消灯が書けなかった可能性を利用者が知れるようにする（ユーザー決定） |
 | 型付きイベント | `extends EventEmitter<UsbProDMXEvents>` | 実行時コード増なし（@types/node 22 で利用可） |
 
@@ -118,7 +120,7 @@ export declare class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 |---|---|---|
 | コンストラクタの自動 open | `open` イベント | `error` イベント |
 | `open()` | resolve | reject（`error` は出さない） |
-| `close()` | Promise（reject しない）+ callback | callback の err（`ERR_CLOSE_FAILED` / `ERR_CLOSE_TIMEOUT`）。callback なしなら `error` イベント |
+| `close()` | Promise（reject しない）+ callback | callback の err（`ERR_CLOSE_FAILED` / `ERR_CLOSE_TIMEOUT`）。callback なしなら `error` イベント（共有した close の失敗は 1 回だけ） |
 | `changeOptions()` | Promise（reject しない） | 再 open 失敗は `error` イベント |
 | `send()` | callback（1 回、常に非同期） | callback のみ（throw / emit しない） |
 
@@ -139,7 +141,7 @@ export declare class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 | closed | opening へ（同期遷移） | 即 resolve、イベントなし | 適用。autoOpen かつ path ありなら opening へ | error `ERR_NOT_OPEN` |
 | opening | 同じ Promise を返す | open を取り消す。`open`/`close` は出さずポートを閉じて closed。`open()` は `ERR_CANCELED` で reject | 取り消してから適用・開き直す | 最新 1 フレームを保持（callback も保持） |
 | open | 即 resolve | closing（同期）→ フラッシュ →（blackout）→ drain → OS close → closed、`close` emit | close と同じ手順の後に開き直す（`close` → `open`） | パイプラインへ |
-| closing | close 完了後に open（待ち行列） | 進行中の close を共有 | close 完了後に実行 | 後ろに open が積まれていれば保持、なければ error |
+| closing | close 完了後に open（待ち行列） | 進行中の close を共有（blackout は判断前なら採用、timeoutMs は無視） | close 完了後に実行 | 後ろに open が積まれていれば保持、なければ error |
 | reconnecting | 次の再接続成功で resolve、停止時は reject | 再接続を止めて closed（`close` は切断時に emit 済みなので出さない） | 再接続を止めて適用し通常 open | フレームは保持、callback は即 error `ERR_NOT_OPEN` |
 
 ### 表 B: 内部イベント × 状態
@@ -176,8 +178,9 @@ export declare class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 ```
 **呼び出し時に同期で行うこと**
 - `open()`: path 空→reject `ERR_NO_PATH` / `#queued==="open"`→`#openP` / 待ち行列空で open→resolve、reconnecting→waiter / それ以外は `#route="hold"`、closed なら `#state="opening"`、epoch を控えて `#runOpen(epoch)` を積む
-- `close()`: `#epoch++`、`#held` 破棄（callback は `ERR_CANCELED`）、再接続タイマー停止、waiter reject、`#route="reject"` / `#queued==="close"`→`#closeP` 共有（2 回目の options は無視）/ 待ち行列空で closed→即 resolve / open・reconnecting なら `#state="closing"` にして `#runClose` を積む
-- `changeOptions()`: 検証（同期 throw）、旧 `blackoutOnClose` を控えて `#options` 即更新 → `#epoch++`、`#held` 破棄、再接続停止 → 開き直すなら `#route="hold"` さもなくば `"reject"` → `#runClose`→`#runOpen(epoch)` を積む（戻り値は reject しない。`#openP` には reject し得る内部 Promise を入れ、握りつぶすのは戻り値側だけ）
+- `close()`: `#epoch++`、`#held` 破棄（callback は `ERR_CANCELED`）、再接続タイマー停止、waiter reject、blackout 指定なら対象接続（`#conn ?? #closingConn`）に `requestBlackout()`、`#route="reject"` / `#queued==="close"`→`#closeP` 共有（2 回目の timeoutMs は無視）/ 待ち行列空で closed→即 resolve / open・reconnecting なら `#state="closing"` にして `#runClose` を積む
+  - close の結果は共有 Promise の同じ Error。callback なしの通知は `#emitCloseError` が WeakSet で重複を除き、1 回の失敗につき `error` は最大 1 回（changeOptions の内部 close も同じ経路）
+- `changeOptions()`: 検証（同期 throw）、旧 `blackoutOnClose` を控えて `#options` 即更新 → `#epoch++`、`#held` 破棄、再接続停止、旧 `blackoutOnClose` なら対象接続に `requestBlackout()` → 開き直すなら `#route="hold"` さもなくば `"reject"` → `#runClose`→`#runOpen(epoch)` を積む（戻り値は reject しない。`#openP` には reject し得る内部 Promise を入れ、握りつぶすのは戻り値側だけ）
 
 **キューで実行すること**
 
@@ -321,9 +324,10 @@ async shutdown({ blackout, timeoutMs }): Promise<Error | null> {
 	const closeError = await closePort(this.#port);         // 失敗は ERR_CLOSE_FAILED（2 秒超えも含む）
 	return timedOut ? closeTimeout(timeoutMs, { cause: closeError ?? undefined }) : closeError;
 }
-async #flush(blackout) {
+requestBlackout() { this.#blackoutRequested = true; }  // 判断点より後の要求は読まれないので無効
+async #flush() {                                      // shutdown は options.blackout なら #blackoutRequested = true にしてから呼ぶ
 	this.#pump(); await this.#idle();              // 書き込み中・保留を書き切る（間引き無視）
-	if (blackout && !this.#lost && !isAllZero(this.#lastSent)) {
+	if (this.#blackoutRequested && !this.#lost && !isAllZero(this.#lastSent)) { // ← 判断点
 		this.#pending = { frame: new Uint8Array(this.#lastSent?.length ?? 512), callbacks: [] };
 		this.#pump(); await this.#idle();
 	}
@@ -403,6 +407,9 @@ async #reconnectAttempt(epoch) {
 - `close(callback?)` / `close(options, callback?)`。引数なし `close()` は artnet-dmx と同形（戻り値が reject しない Promise になるだけ）
 - 引数は緩く解釈: 第 1 引数が関数→callback / オブジェクト→`blackout` は boolean のときだけ、`timeoutMs` は 0 以上の有限数のときだけ採用（イベントオブジェクトを渡されても壊れない）
 - `blackout` 省略時は `blackoutOnClose`（既定 false）。`changeOptions` の内部 close は旧設定に従う
+- 複数の close 要求の blackout は OR。判断の時点は `Connection.shutdown` が「受け付け済みのフレームを書き切り、全 0 フレームを積むか判断する時点」。それまでに届いた要求（close()・changeOptions の内部 close）のどれかが blackout なら書く。判断後の要求は採用しない
+  - 要求は接続に紐づける: close() / changeOptions() は呼び出し時に、open 中の `#conn` か shutdown 中の `#closingConn` へ `requestBlackout()`。close() は以降の open をすべて取り消すので、ある close 要求が閉じ得る接続は呼び出し時点のその接続だけ
+  - 例: `close(); close({blackout:true})`、`changeOptions(); close({blackout:true})`、`close(); open(); close({blackout:true})` はいずれもブラックアウトする
 - 手順: 保留を書き切る → 全 0 フレーム → drain → OS close（全体 `timeoutMs` 上限）
 - 全 0 フレームの ch 数は直前と同じ（未送信なら 512）。直前が全 0 ならスキップ
 - open 状態でないとき（opening / reconnecting / closed / 喪失済み）は行わない。プロセス終了フックは持たず README に例を載せる
@@ -542,7 +549,7 @@ jobs:
 `test/setup.ts` で `vi.mock("serialport", …)` を 1 か所に置き、`SerialPort` を差し替える（本番コード変更不要）。
 ```ts
 // test/helpers/controllable-binding.ts
-export const control = { openDelayMs: 0, closeDelayMs: 0, failOpen: null, failWrite: null, hangWrite: false, ports: [] };
+export const control = { openDelayMs: 0, closeDelayMs: 0, failOpen: null, failWrite: null, writeDelayMs: 0, hangWrite: false, failClose: null, ports: [] };
 export const ControllableBinding = {
 	...MockBinding,
 	async open(options) {
@@ -551,7 +558,7 @@ export const ControllableBinding = {
 		const port = await MockBinding.open(options);
 		const close = port.close.bind(port), write = port.write.bind(port);
 		port.close = async () => { if (control.closeDelayMs) await delay(control.closeDelayMs); return close(); }; // 遅延中は lock 保持
-		port.write = async (b) => { if (control.hangWrite) return new Promise(() => {}); if (control.failWrite) throw control.failWrite; return write(b); };
+		port.write = async (b) => { if (control.hangWrite) return new Promise(() => {}); if (control.writeDelayMs) await delay(control.writeDelayMs); if (control.failWrite) throw control.failWrite; return write(b); };
 		control.ports.push(port);
 		return port;
 	},
@@ -633,6 +640,8 @@ class SerialPort extends actual.SerialPortMock {
 
 ### close・blackout・list・型・スモーク
 - B1 `close({blackout:true})` の最後の書き込みが直前と同 ch 数の全 0 / B2 `blackoutOnClose: true` で `close()` が blackout、`close({blackout:false})` で上書き可 / B3 未送信なら 512ch 全 0 / B4 直前が全 0 なら追加書き込みなし / B5 A（書き込み中）・B（保留）・`close({blackout:true})` で A・B・全 0 の順 / B6 `hangWrite` で timeoutMs 後に resolve、close の callback は `ERR_CLOSE_TIMEOUT`（callback なしなら `error` イベント、changeOptions でも `error`）、未完了 callback は `ERR_CANCELED`、ポートは閉じる。blackout あり・なしの両方。続く OS close の失敗は cause / B7 opening / reconnecting / closed では blackout しない / B8 changeOptions が旧ポートに全 0（`blackoutOnClose: true`）/ B9 `close(cb)`・`close(opts, cb)`・`close(イベント風オブジェクト)` の解釈 / B10 close 前に drain を呼ぶ
+- B11 あとから頼んだブラックアウト: `close(); close({blackout:true})`・`changeOptions(); close({blackout:true})`・`close(); open(); close({blackout:true})`・`close({blackout:false}); changeOptions()`（旧 blackoutOnClose が true）で全 0 を書く。書き込み中（`writeDelayMs`）の要求は採用、OS close 中（判断後）の要求は採用しない、open を取り消した要求は後の接続に影響しない
+- B12 OS close 失敗時、callback なし `close()` 2 回・`changeOptions({autoOpen:false})` + `close()` で `error` は 1 回。callback はそれぞれエラーを受け取る
 - LS1 `UsbProDMX.list()` がモックのポートを返す
 - T1 `test/types/usage.ts`（型付きリスナー、誤引数の `@ts-expect-error`、artnet-dmx 形の 2 引数 callback、Buffer を data に）
 - SM1 CJS require で export が揃う / SM2 ESM named import が通る / SM3 `dist/*.d.ts` に serialport の import がない
