@@ -246,7 +246,10 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 		this.#route = "hold";
 		if (this.#state === PortState.closed) this.#state = PortState.opening;
 		const epoch = this.#epoch;
-		const opening = this.#enqueue(() => this.#runOpen(epoch), "open");
+		const opening = this.#enqueue(
+			(finish) => this.#runOpen(epoch, finish),
+			"open",
+		);
 		this.#openP = opening;
 		return opening;
 	};
@@ -282,7 +285,7 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 			if (this.#state !== PortState.closed) this.#state = PortState.closing;
 			const { blackout, timeoutMs } = request;
 			result = this.#enqueue(
-				() => this.#runClose(blackout, timeoutMs),
+				(finish) => this.#runClose(blackout, timeoutMs, finish),
 				"close",
 			);
 			this.#closeP = result;
@@ -319,7 +322,7 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 		}
 		const epoch = this.#epoch;
 		const closing = this.#enqueue(
-			() => this.#runClose(blackout, DEFAULT_CLOSE_TIMEOUT_MS),
+			(finish) => this.#runClose(blackout, DEFAULT_CLOSE_TIMEOUT_MS, finish),
 			reopen ? null : "close",
 		);
 		const closed = closing.then((error) => {
@@ -329,7 +332,10 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 			this.#closeP = closing;
 			return closed;
 		}
-		const opening = this.#enqueue(() => this.#runOpen(epoch), "open");
+		const opening = this.#enqueue(
+			(finish) => this.#runOpen(epoch, finish),
+			"open",
+		);
 		// Mark the internal promise as handled; open() callers that share it
 		// still receive the rejection.
 		opening.catch(noop);
@@ -398,11 +404,13 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 
 	/**
 	 * Appends an operation to the lifecycle queue.
-	 * @param task - Operation to run after the previous ones.
+	 * @param task - Operation to run after the previous ones. It receives a
+	 * function that stops open() and close() from sharing the operation; the
+	 * task calls it once its outcome is decided, before any user code runs.
 	 * @param kind - Set for operations that open() or close() may share.
 	 */
 	#enqueue<T>(
-		task: () => Promise<T>,
+		task: (finish: () => void) => Promise<T>,
 		kind: QueuedKind | null = null,
 	): Promise<T> {
 		this.#pendingOps++;
@@ -411,17 +419,21 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 			this.#queued = kind;
 			this.#queuedToken = token;
 		}
-		const run = this.#chain.then(task);
+		/** Stops sharing this operation, unless a newer one took its place. */
+		const finish = (): void => {
+			if (this.#queuedToken !== token) return;
+			this.#queued = null;
+			this.#queuedToken = null;
+			this.#openP = null;
+			this.#closeP = null;
+		};
+		const run = this.#chain.then(() => task(finish));
 		// Registered before any caller's handler, so the bookkeeping is up to
-		// date when the caller resumes.
+		// date when the caller resumes. finish() is repeated here for tasks
+		// that end without calling it (cancellation).
 		const settle = (): void => {
 			this.#pendingOps--;
-			if (this.#queuedToken === token) {
-				this.#queued = null;
-				this.#queuedToken = null;
-				this.#openP = null;
-				this.#closeP = null;
-			}
+			finish();
 		};
 		this.#chain = run.then(settle, settle);
 		return run;
@@ -431,8 +443,9 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	 * Queued part of opening: opens a new SerialPort and enters the open
 	 * state, unless a newer close() or changeOptions() canceled it.
 	 * @param epoch - Epoch when the open was requested.
+	 * @param finish - Stops open() from sharing this operation.
 	 */
-	async #runOpen(epoch: number): Promise<void> {
+	async #runOpen(epoch: number, finish: () => void): Promise<void> {
 		if (epoch !== this.#epoch) throw canceledError();
 		this.#state = PortState.opening;
 		const { path, baudRate } = this.#options;
@@ -444,6 +457,8 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 			const error = openFailedError(path, cause);
 			this.#state = PortState.closed;
 			this.#route = "reject";
+			// A send callback that calls open() must start a new attempt.
+			finish();
 			this.#dropHeld(error);
 			throw error;
 		}
@@ -460,6 +475,9 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 		const held = this.#held;
 		this.#held = null;
 		if (held) conn.submit(held.frame, held.callbacks);
+		// Listeners (and a loss right after opening) must see no open in
+		// progress, so that open() and close() start new operations.
+		finish();
 		this.#emitSafe("open", { reconnected: false });
 	}
 
@@ -468,9 +486,14 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	 * closed state.
 	 * @param blackout - Write an all-zero frame before closing.
 	 * @param timeoutMs - Upper bound for flushing.
+	 * @param finish - Stops close() from sharing this operation.
 	 * @returns `null` on success, or the close error.
 	 */
-	async #runClose(blackout: boolean, timeoutMs: number): Promise<Error | null> {
+	async #runClose(
+		blackout: boolean,
+		timeoutMs: number,
+		finish: () => void,
+	): Promise<Error | null> {
 		const conn = this.#conn;
 		this.#conn = null;
 		let error: Error | null = null;
@@ -479,6 +502,7 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 			error = await conn.shutdown({ blackout, timeoutMs });
 		}
 		if (this.#state === PortState.closing) this.#state = PortState.closed;
+		finish();
 		if (conn) {
 			const lostError = conn.lostError;
 			this.#emitSafe("close", {

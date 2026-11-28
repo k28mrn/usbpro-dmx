@@ -7,6 +7,7 @@ import {
 	createDmx,
 	type EventLog,
 	frame,
+	framesOf,
 	openPorts,
 	PATH,
 	PATH_B,
@@ -102,6 +103,69 @@ describe("open", () => {
 		expect(error.code).toBe(ErrorCode.openFailed);
 		expect(error.cause).toBe(control.failOpen);
 		expect(error.message).toContain(PATH);
+	});
+
+	it("L22: open() from the callback of a failed open starts a new attempt", async () => {
+		const { dmx, log } = createDmx({ path: "/dev/tty.usbserial-MISSING" });
+		const autoOpen = dmx.open();
+		let retry: Promise<unknown> | undefined;
+		let stateAfterRetry: PortState | undefined;
+		dmx.send({
+			data: frame(1),
+			callback: (_status, _message, error) => {
+				expect(error).toMatchObject({ code: ErrorCode.openFailed });
+				retry = rejection(dmx.open());
+				stateAfterRetry = dmx.state;
+			},
+		});
+		const first = await rejection(autoOpen);
+		await tick(0);
+		expect(stateAfterRetry).toBe(PortState.opening);
+		const second = await retry;
+		expect(second).toMatchObject({ code: ErrorCode.openFailed });
+		expect(second).not.toBe(first);
+		expect(dmx.state).toBe(PortState.closed);
+		expect(log.names).toEqual(["error"]);
+	});
+
+	it("L22: the retry succeeds once the device is back", async () => {
+		control.failOpen = enoent();
+		const { dmx, log } = createDmx({ keepAliveMs: 0 });
+		let retry: Promise<void> | undefined;
+		send(dmx, frame(1));
+		dmx.send({
+			data: frame(2),
+			callback: () => {
+				control.failOpen = null;
+				retry = dmx.open();
+				dmx.send({ data: frame(3) });
+			},
+		});
+		await tick(0);
+		await settle(retry ?? Promise.reject(new Error("no retry")));
+		expect(dmx.state).toBe(PortState.open);
+		expect(log.names).toEqual(["error", "open"]);
+		expect(framesOf(0)).toEqual([frame(3)]);
+	});
+
+	it("L23: open() from a close listener after a loss right after opening reopens", async () => {
+		const { dmx, log } = createDmx();
+		dmx.once("open", () => {
+			control.serialPorts[0]?.emit("error", new Error("EIO"));
+		});
+		let reopen: Promise<void> | undefined;
+		let stateAfterReopen: PortState | undefined;
+		dmx.once("close", () => {
+			reopen = dmx.open();
+			stateAfterReopen = dmx.state;
+		});
+		await tick(0);
+		expect(stateAfterReopen).toBe(PortState.opening);
+		await settle(reopen ?? Promise.reject(new Error("no reopen")));
+		expect(dmx.state).toBe(PortState.open);
+		expect(log.names).toEqual(["open", "close", "open"]);
+		expect(openPorts()).toEqual([PATH]);
+		expectAlternating(log);
 	});
 
 	it("L6: rejects open() without emitting error", async () => {

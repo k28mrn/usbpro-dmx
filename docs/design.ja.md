@@ -176,14 +176,21 @@ export declare class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 - `changeOptions()`: 検証（同期 throw）、旧 `blackoutOnClose` を控えて `#options` 即更新 → `#epoch++`、`#held` 破棄、再接続停止 → 開き直すなら `#route="hold"` さもなくば `"reject"` → `#runClose`→`#runOpen(epoch)` を積む（戻り値は reject しない。`#openP` には reject し得る内部 Promise を入れ、握りつぶすのは戻り値側だけ）
 
 **キューで実行すること**
+
+`#enqueue(task, kind)` は task に完了関数 `finish` を渡す。`finish()` は、その操作が `#queued` の持ち主のままなら `#queued` / `#openP` / `#closeP` を消す（新しい操作に置き換わっていれば何もしない）。task は結果が確定した時点で、ユーザーコード（callback・リスナー）が走る前に `finish()` を呼ぶ。Promise チェーンの `settle` でも `finish()` を呼ぶが、これは取り消し経路など `finish()` を呼ばずに終わる task のための保険。
+
+- 理由: `settle` は task の Promise が解決した後にしか走らない。open 失敗時に保持フレームの callback（`#dropHeld` が予約）や、open 直後の喪失で出る `close` のリスナーが `open()` を呼ぶと、`settle` 前なので古い `#openP` が返り、再試行されなかった
 ```ts
-async #runOpen(epoch) {
+async #runOpen(epoch, finish) {
 	if (epoch !== this.#epoch) throw canceled();
 	this.#state = "opening";
 	let port;
 	try { port = await attemptOpen(this.#options); }      // 毎回新しい SerialPort
 	catch (cause) {
-		if (epoch === this.#epoch) { this.#state = "closed"; this.#route = "reject"; this.#failHeld(openFailed(cause)); }
+		if (epoch !== this.#epoch) throw canceled();
+		this.#state = "closed"; this.#route = "reject";
+		finish();                                            // callback 内の open() は新しい試行になる
+		this.#dropHeld(openFailed(cause));
 		throw openFailed(cause);
 	}
 	if (epoch !== this.#epoch) { await closeQuietly(port); throw canceled(); }
@@ -191,13 +198,15 @@ async #runOpen(epoch) {
 	this.#state = "open"; this.#route = "conn";
 	const held = this.#held; this.#held = null;
 	if (held) this.#conn.submit(held.frame, held.callbacks);
+	finish();                                              // リスナーや直後の喪失から見て open は完了済み
 	this.#emitSafe("open", { reconnected: false });
 }
-async #runClose({ blackout, timeoutMs }): Promise<Error | null> {
+async #runClose(blackout, timeoutMs, finish): Promise<Error | null> {
 	const conn = this.#conn; this.#conn = null;
 	let err = null;
 	if (conn) { this.#state = "closing"; err = await conn.shutdown({ blackout, timeoutMs }); }
-	this.#state = "closed"; this.#rc = null;
+	if (this.#state === "closing") this.#state = "closed";
+	finish();                                              // close リスナー内の close() / open() は新しい操作
 	if (conn) this.#emitSafe("close", { disconnected: false, willReconnect: false, error: conn.lostError });
 	return err;
 }
@@ -554,6 +563,8 @@ class SerialPort extends actual.SerialPortMock {
 - L19 changeOptions の再 open 失敗は `error` イベント、Promise は resolve
 - L20 `const { open, close, changeOptions } = dmx` が動く
 - L21 open / close / changeOptions を乱数で 200 回、I1・最終状態の整合・未処理例外なし
+- L22 open 失敗（存在しないパス）の保持フレーム callback 内で `open()` → 同期で opening になり新しい試行が走る。デバイスが戻っていれば成功する
+- L23 open 直後の喪失で出た `close` のリスナー内で `open()` → 同期で opening になり開き直す
 
 ### send
 - S1 最初の送信が success、バイト列一致 / S2 同一データは noChange で書き込みなし / S3 1 byte 変更で success
