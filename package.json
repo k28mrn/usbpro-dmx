@@ -1,0 +1,71 @@
+{
+	"name": "usbpro-dmx",
+	"version": "0.1.0",
+	"description": "ENTTEC DMX USB Pro controller for Node.js with an artnet-dmx compatible API",
+	"keywords": [
+		"dmx",
+		"dmx512",
+		"enttec",
+		"dmx-usb-pro",
+		"usb-pro",
+		"lighting",
+		"serialport",
+		"ftdi"
+	],
+	"license": "MIT",
+	"author": "K28",
+	"homepage": "https://github.com/k28mrn/usbpro-dmx#readme",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/k28mrn/usbpro-dmx.git"
+	},
+	"bugs": {
+		"url": "https://github.com/k28mrn/usbpro-dmx/issues"
+	},
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		},
+		"./package.json": "./package.json"
+	},
+	"files": [
+		"dist",
+		"src"
+	],
+	"sideEffects": false,
+	"engines": {
+		"node": ">=22"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
+	"scripts": {
+		"clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+		"build": "npm run clean && tsc -p tsconfig.build.json",
+		"typecheck": "tsc -p tsconfig.json && tsc -p test/tsconfig.json",
+		"lint": "biome check .",
+		"format": "biome check --write .",
+		"test": "vitest run",
+		"test:watch": "vitest",
+		"test:smoke": "node test/smoke/cjs.cjs && node test/smoke/esm.mjs",
+		"check:pack": "publint --strict && attw --pack .",
+		"check": "npm run lint && npm run typecheck && npm test && npm run build && npm run test:smoke && npm run check:pack",
+		"prepublishOnly": "npm run check"
+	},
+	"peerDependencies": {
+		"serialport": "^12.0.0 || ^13.0.0"
+	},
+	"devDependencies": {
+		"@arethetypeswrong/cli": "^0.18.5",
+		"@biomejs/biome": "2.6.9",
+		"@serialport/binding-mock": "10.2.2",
+		"@types/node": "^22.20.7",
+		"publint": "^0.3.25",
+		"serialport": "^13.0.0",
+		"typescript": "^7.0.2",
+		"vitest": "^5.1.2"
+	}
+}
