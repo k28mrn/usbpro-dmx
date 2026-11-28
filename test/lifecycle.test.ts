@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { ErrorCode, PortState, SendStatus } from "../src/enums";
 import { UsbProDMXError } from "../src/errors";
-import type { CloseCallback } from "../src/types";
-import { control, enoent } from "./helpers/controllable-binding";
+import type { CloseCallback, OptionsProps } from "../src/types";
+import { control, enoent, enxio } from "./helpers/controllable-binding";
 import {
+	cleanupHarness,
 	createDmx,
+	createPorts,
 	type EventLog,
 	frame,
 	framesOf,
@@ -32,14 +34,214 @@ function rejection(promise: Promise<unknown>): Promise<unknown> {
 /**
  * Checks invariant I1: `open` and `close` alternate, starting with `open`.
  * @param log - Event log of the instance.
+ * @param label - Prefix of the assertion messages.
  */
-function expectAlternating(log: EventLog): void {
+function expectAlternating(log: EventLog, label = ""): void {
 	const sequence = log.names.filter(
 		(name) => name === "open" || name === "close",
 	);
 	sequence.forEach((name, index) => {
-		expect(name, `event #${index}`).toBe(index % 2 === 0 ? "open" : "close");
+		expect(name, `${label} event #${index}`).toBe(
+			index % 2 === 0 ? "open" : "close",
+		);
 	});
+}
+
+/**
+ * Creates a deterministic pseudo-random number generator (mulberry32).
+ * @param seed - Initial state.
+ */
+function createRandom(seed: number): () => number {
+	let state = seed | 0;
+	return () => {
+		state = (state + 0x6d2b79f5) | 0;
+		let t = Math.imul(state ^ (state >>> 15), 1 | state);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+/** Counts observed by one randomized scenario. */
+interface ScenarioResult {
+	/** Number of `open` events. */
+	opens: number;
+	/** Number of injected losses. */
+	losses: number;
+}
+
+/** Codes that a randomized scenario may report with the `error` event. */
+const SCENARIO_ERROR_CODES: readonly string[] = [
+	ErrorCode.openFailed,
+	ErrorCode.closeTimeout,
+	ErrorCode.reconnectFailed,
+];
+
+/**
+ * Runs one randomized scenario that mixes lifecycle calls, sends, losses,
+ * failing and hanging writes, failing opens and re-entrant listeners, then
+ * checks the invariants: I1 (open/close alternate), I2 (every send callback
+ * once and asynchronously), every close callback once, the final state, no
+ * port or timer left after close() (I4) and an immediate reopen.
+ * @param seed - Seed of the scenario.
+ */
+async function runScenario(seed: number): Promise<ScenarioResult> {
+	const random = createRandom(seed);
+	/**
+	 * Picks one item at random.
+	 * @param items - Candidates.
+	 */
+	const pick = <T>(items: readonly T[]): T =>
+		items[Math.floor(random() * items.length)] as T;
+	const label = `seed 0x${seed.toString(16)}`;
+	/** Creates a random reconnect option. */
+	const reconnectOption = (): OptionsProps["reconnect"] =>
+		random() < 0.4
+			? false
+			: {
+					initialDelayMs: pick([5, 10]),
+					maxDelayMs: pick([20, 40]),
+					maxAttempts: pick([1, 3, Number.POSITIVE_INFINITY]),
+				};
+	control.openDelayMs = pick([0, 2]);
+	control.closeDelayMs = pick([0, 3]);
+	const { dmx, log } = createDmx({
+		path: pick([PATH, PATH_B]),
+		minIntervalMs: pick([0, 4]),
+		keepAliveMs: pick([0, 15]),
+		writeTimeoutMs: pick([0, 25]),
+		blackoutOnClose: random() < 0.3,
+		reconnect: reconnectOption(),
+	});
+	const sendCalls: number[] = [];
+	let syncSendCalls = 0;
+	const closeCalls: number[] = [];
+	const pending: Promise<unknown>[] = [];
+	let reentrancy = true;
+	let losses = 0;
+
+	/** Sends a random frame and counts its callback calls. */
+	const doSend = (): void => {
+		const index = sendCalls.push(0) - 1;
+		let inSend = true;
+		dmx.send({
+			data: frame(Math.floor(random() * 256), pick([1, 24, 512])),
+			callback: () => {
+				sendCalls[index] = (sendCalls[index] ?? 0) + 1;
+				if (inSend) syncSendCalls++;
+			},
+		});
+		inSend = false;
+	};
+	/** Calls open() and ignores its rejection. */
+	const doOpen = (): void => {
+		pending.push(dmx.open().catch(() => {}));
+	};
+	/** Calls close() with random arguments and counts its callback calls. */
+	const doClose = (): void => {
+		const variant = random();
+		if (variant < 0.3) {
+			pending.push(dmx.close());
+			return;
+		}
+		const index = closeCalls.push(0) - 1;
+		const callback: CloseCallback = () => {
+			closeCalls[index] = (closeCalls[index] ?? 0) + 1;
+		};
+		pending.push(
+			variant < 0.6
+				? dmx.close(callback)
+				: dmx.close(
+						{ blackout: random() < 0.5, timeoutMs: pick([30, 200]) },
+						callback,
+					),
+		);
+	};
+	/** Calls changeOptions() with a random path and options. */
+	const doChange = (): void => {
+		pending.push(
+			dmx.changeOptions({
+				path: pick([PATH, PATH_B]),
+				...(random() < 0.2 ? { autoOpen: random() < 0.5 } : {}),
+				...(random() < 0.2 ? { reconnect: reconnectOption() } : {}),
+			}),
+		);
+	};
+	/** Makes an open port fail like an unplugged device. */
+	const lose = (): void => {
+		const port = control.serialPorts.filter((p) => p.isOpen).at(-1);
+		if (!port) return;
+		losses++;
+		if (random() < 0.5) port.emit("error", new Error("EIO"));
+		else port.close();
+	};
+	/** Adds a one-shot listener that calls the API from inside an event. */
+	const reenter = (): void => {
+		const action = pick([doOpen, doClose, doChange, doSend]);
+		const listener = (): void => {
+			if (reentrancy) action();
+		};
+		const event = pick(["open", "close", "reconnecting"] as const);
+		if (event === "open") dmx.once("open", listener);
+		else if (event === "close") dmx.once("close", listener);
+		else dmx.once("reconnecting", listener);
+	};
+
+	for (let i = 0; i < 30; i++) {
+		const r = random();
+		if (r < 0.14) doOpen();
+		else if (r < 0.26) doClose();
+		else if (r < 0.34) doChange();
+		else if (r < 0.56) doSend();
+		else if (r < 0.66) lose();
+		else if (r < 0.72) control.failWrite = control.failWrite ? null : enxio();
+		else if (r < 0.77) control.hangWrite = !control.hangWrite;
+		else if (r < 0.83) control.failOpen = control.failOpen ? null : enoent();
+		else reenter();
+		await tick(pick([0, 0, 1, 3, 8, 20]));
+	}
+
+	// Remove the faults, close and check what is left.
+	reentrancy = false;
+	control.failWrite = null;
+	control.hangWrite = false;
+	control.failOpen = null;
+	await settle(dmx.close());
+	await settle(Promise.all(pending));
+	expect(dmx.state, label).toBe(PortState.closed);
+	expect(openPorts(), label).toEqual([]);
+	expect(vi.getTimerCount(), label).toBe(0);
+
+	// The same instance reopens right away.
+	await settle(dmx.open());
+	expect(dmx.state, label).toBe(PortState.open);
+	expect(openPorts(), label).toEqual([dmx.path]);
+	const sent = send(dmx, frame(255, 24));
+	await tick(0);
+	expect(
+		sent.calls.map((call) => call.status),
+		label,
+	).toEqual([SendStatus.success]);
+	await settle(dmx.close());
+	expect(openPorts(), label).toEqual([]);
+	expect(vi.getTimerCount(), label).toBe(0);
+
+	expectAlternating(log, label);
+	expect(syncSendCalls, label).toBe(0);
+	expect(
+		sendCalls.filter((calls) => calls !== 1),
+		label,
+	).toEqual([]);
+	expect(
+		closeCalls.filter((calls) => calls !== 1),
+		label,
+	).toEqual([]);
+	for (const error of log.errors) {
+		expect(error, label).toBeInstanceOf(UsbProDMXError);
+		expect(SCENARIO_ERROR_CODES, label).toContain(
+			(error as UsbProDMXError).code,
+		);
+	}
+	return { opens: log.of("open").length, losses };
 }
 
 describe("open", () => {
@@ -469,16 +671,74 @@ describe("bound methods", () => {
 	});
 });
 
+describe("listener exceptions", () => {
+	it("E1: rethrows listener exceptions asynchronously and keeps working", async () => {
+		const thrown: unknown[] = [];
+		const onUncaught = (error: unknown): void => {
+			thrown.push(error);
+		};
+		process.on("uncaughtException", onUncaught);
+		try {
+			const { dmx, log } = createDmx({
+				keepAliveMs: 0,
+				reconnect: { initialDelayMs: 100 },
+			});
+			dmx.on("open", () => {
+				throw new Error("from open");
+			});
+			dmx.on("close", () => {
+				throw new Error("from close");
+			});
+			dmx.on("reconnecting", () => {
+				throw new Error("from reconnecting");
+			});
+			await tick(0);
+			expect(dmx.state).toBe(PortState.open);
+			const first = send(dmx, frame(1));
+			await tick(0);
+			expect(first.calls[0]?.status).toBe(SendStatus.success);
+			// A loss: the close and reconnecting listeners throw.
+			control.serialPorts[0]?.emit("error", new Error("EIO"));
+			expect(dmx.state).toBe(PortState.reconnecting);
+			await tick(100);
+			expect(dmx.state).toBe(PortState.open);
+			expect(framesOf(1)).toEqual([frame(1)]);
+			await settle(dmx.close());
+			expect(dmx.state).toBe(PortState.closed);
+			await settle(dmx.open());
+			const again = send(dmx, frame(2));
+			await tick(0);
+			expect(again.calls[0]?.status).toBe(SendStatus.success);
+			await settle(dmx.close());
+			await tick(0);
+			expect(thrown.map((error) => (error as Error).message)).toEqual([
+				"from open",
+				"from close",
+				"from reconnecting",
+				"from open",
+				"from close",
+				"from open",
+				"from close",
+			]);
+			expect(log.names).toEqual([
+				"open",
+				"close",
+				"reconnecting",
+				"open",
+				"close",
+				"open",
+				"close",
+			]);
+			expectAlternating(log);
+		} finally {
+			process.off("uncaughtException", onUncaught);
+		}
+	});
+});
+
 describe("random lifecycle operations", () => {
 	it("L21: keeps open/close alternating and ends consistently", async () => {
-		// Deterministic pseudo-random sequence (mulberry32).
-		let seed = 0x12345678;
-		const random = (): number => {
-			seed = (seed + 0x6d2b79f5) | 0;
-			let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-		};
+		const random = createRandom(0x12345678);
 		control.openDelayMs = 3;
 		control.closeDelayMs = 3;
 		const { dmx, log } = createDmx();
@@ -516,4 +776,33 @@ describe("random lifecycle operations", () => {
 			expectOpen ? SendStatus.success : SendStatus.error,
 		);
 	});
+
+	/** Number of randomized scenarios run by each test below. */
+	const SCENARIOS_PER_TEST = 25;
+	/** Number of tests that run randomized scenarios. */
+	const SCENARIO_TESTS = 12;
+
+	it.each(Array.from({ length: SCENARIO_TESTS }, (_, index) => index))(
+		"L21: randomized scenarios with faults and re-entrancy (#%i)",
+		async (index) => {
+			let opens = 0;
+			let losses = 0;
+			for (let n = 0; n < SCENARIOS_PER_TEST; n++) {
+				if (n > 0) {
+					// Start every scenario from a clean harness.
+					await cleanupHarness();
+					vi.useFakeTimers();
+					createPorts();
+				}
+				const result = await runScenario(
+					0x5eed0000 + index * SCENARIOS_PER_TEST + n,
+				);
+				opens += result.opens;
+				losses += result.losses;
+			}
+			// The scenarios must actually exercise transitions and losses.
+			expect(opens).toBeGreaterThan(SCENARIOS_PER_TEST);
+			expect(losses).toBeGreaterThan(SCENARIOS_PER_TEST / 2);
+		},
+	);
 });

@@ -244,6 +244,25 @@ describe("automatic reconnection", () => {
 		expect(log.names).toHaveLength(4);
 	});
 
+	it("R17: changeOptions() rejects open() calls waiting for the reconnection", async () => {
+		const created = await openWithFrame({ reconnect: true });
+		const { dmx, log } = created;
+		await unplug(created);
+		const waiting = dmx.open().then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		control.failOpen = null;
+		const changing = dmx.changeOptions({ path: PATH_B });
+		expect(await waiting).toMatchObject({
+			code: ErrorCode.canceled,
+			message: "changeOptions() stopped the reconnection.",
+		});
+		await settle(changing);
+		expect(dmx.state).toBe(PortState.open);
+		expect(log.errors).toEqual([]);
+	});
+
 	it("R9: gives up after maxAttempts with ERR_RECONNECT_FAILED", async () => {
 		const created = await openWithFrame({ reconnect: { maxAttempts: 3 } });
 		const { dmx, log } = created;

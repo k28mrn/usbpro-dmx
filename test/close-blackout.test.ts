@@ -443,3 +443,52 @@ describe("close arguments", () => {
 		expect(openPorts()).toEqual([]);
 	});
 });
+
+describe("time limits of closing", () => {
+	it("C1: completes with ERR_CLOSE_FAILED when the OS close takes over 2 s", async () => {
+		const { dmx, log } = await openDmx();
+		control.closeDelayMs = 5000;
+		const calls: (Error | null | undefined)[] = [];
+		let resolved = false;
+		void dmx
+			.close((error) => calls.push(error))
+			.then(() => {
+				resolved = true;
+			});
+		await tick(1999);
+		expect(resolved).toBe(false);
+		await tick(1);
+		await tick(0);
+		expect(resolved).toBe(true);
+		expect(calls).toHaveLength(1);
+		expect(calls[0]).toMatchObject({
+			code: ErrorCode.closeFailed,
+			cause: { message: "OS close did not finish within 2000 ms" },
+		});
+		expect(dmx.state).toBe(PortState.closed);
+		expect(log.names).toEqual(["open", "close"]);
+		// The OS close finishes later and releases the port.
+		expect(openPorts()).toEqual([PATH]);
+		await tick(3000);
+		expect(openPorts()).toEqual([]);
+	});
+
+	it("C3: a drain that never completes ends with the close timeout", async () => {
+		const { dmx, log } = await openDmx();
+		send(dmx, frame(1));
+		await tick(0);
+		control.hangDrain = true;
+		const calls: (Error | null | undefined)[] = [];
+		void dmx.close({ timeoutMs: 300 }, (error) => calls.push(error));
+		await tick(299);
+		expect(calls).toEqual([]);
+		expect(control.log.at(-1)).toBe(`drain:${PATH}`);
+		await tick(1);
+		await tick(0);
+		expect(calls[0]).toMatchObject({ code: ErrorCode.closeTimeout });
+		expect(framesOf(0)).toEqual([frame(1)]);
+		expect(openPorts()).toEqual([]);
+		expect(dmx.state).toBe(PortState.closed);
+		expect(log.names).toEqual(["open", "close"]);
+	});
+});

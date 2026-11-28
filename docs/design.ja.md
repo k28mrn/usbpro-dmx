@@ -565,7 +565,7 @@ jobs:
 `test/setup.ts` で `vi.mock("serialport", …)` を 1 か所に置き、`SerialPort` を差し替える（本番コード変更不要）。
 ```ts
 // test/helpers/controllable-binding.ts
-export const control = { openDelayMs: 0, hangOpen: false, closeDelayMs: 0, failOpen: null, failWrite: null, writeDelayMs: 0, hangWrite: false, failClose: null, ports: [] };
+export const control = { openDelayMs: 0, hangOpen: false, closeDelayMs: 0, failOpen: null, failWrite: null, writeDelayMs: 0, hangWrite: false, failClose: null, hangDrain: false, ports: [] };
 export const ControllableBinding = {
 	...MockBinding,
 	async open(options) {
@@ -617,6 +617,8 @@ class SerialPort extends actual.SerialPortMock {
 - L19 changeOptions の再 open 失敗は `error` イベント、Promise は resolve
 - L20 `const { open, close, changeOptions } = dmx` が動く
 - L21 open / close / changeOptions を乱数で 200 回、I1・最終状態の整合・未処理例外なし
+  - 拡張: シード固定の乱数シナリオ 300 本（12 テスト × 25 本、各 30 操作）。open / close（引数・callback の有無を乱択）/ changeOptions（path・autoOpen・reconnect）/ send に加え、喪失の注入（port の error・OS close）、`failWrite` / `hangWrite` / `failOpen` の切替、再接続の有効・無効、`writeTimeoutMs` の有無、`open` / `close` / `reconnecting` リスナーからの再入を混ぜる。最後に障害を解除して `close()` し、I1、I2（send callback がちょうど 1 回かつ非同期）、close callback がちょうど 1 回、最終状態 closed、残ポートなし、残タイマーなし（I4）、直後の再 open と送信成功、`error` のコードが想定内（`ERR_OPEN_FAILED` / `ERR_CLOSE_TIMEOUT` / `ERR_RECONNECT_FAILED`）を検査する
+- E1 `open` / `close` / `reconnecting` のリスナーが throw しても、例外は非同期に外へ出て（uncaughtException）、内部状態は壊れない（再接続・close・再 open・送信が続けて動く）
 - L22 open 失敗（存在しないパス）の保持フレーム callback 内で `open()` → 同期で opening になり新しい試行が走る。デバイスが戻っていれば成功する
 - L23 open 直後の喪失で出た `close` のリスナー内で `open()` → 同期で opening になり開き直す
 - L24 OS の open が返らない（`hangOpen`）と 5000ms で `ERR_OPEN_FAILED`（cause は TimeoutError）、タイマーが残らない。上限後に開いたポート（`openDelayMs: 7000`）は閉じてリークしない。開いている途中の `close()` は上限時間で完了し、`open()` は `ERR_CANCELED`
@@ -660,12 +662,14 @@ class SerialPort extends actual.SerialPortMock {
 - R12 port の `close` / `error` イベント経由の喪失も同経路、通知 1 回
 - R13 復帰後（復元フレームの書き込み成功で安定）にバックオフがリセット
 - R16 open が返らない再接続試行は 5000ms で失敗扱い（次の `reconnecting` の error は cause が TimeoutError の `ERR_OPEN_FAILED`）
+- R17 再接続を待っている `open()` は `changeOptions()` で `ERR_CANCELED` になる
 - R14 `initialDelayMs: 50, maxAttempts: 3` で open は成功するが書き込みが失敗し続けると、遅延が 50 / 100 / 200 と延び、3 回で `ERR_RECONNECT_FAILED`（最後の `close` は `willReconnect:false`）、タイマー・ポートが残らない。最後の `close` のリスナーで `close()` すると `error` は出ない
 - R15 未安定（`maxDelayMs` 未満）の喪失は試行回数を引き継ぐ。`maxDelayMs` 経過または書き込み成功で安定し、次の喪失は attempt 1
 
 ### close・blackout・list・型・スモーク
 - B1 `close({blackout:true})` の最後の書き込みが直前と同 ch 数の全 0 / B2 `blackoutOnClose: true` で `close()` が blackout、`close({blackout:false})` で上書き可 / B3 未送信なら 512ch 全 0 / B4 直前が全 0 なら追加書き込みなし / B5 A（書き込み中）・B（保留）・`close({blackout:true})` で A・B・全 0 の順 / B6 `hangWrite` で timeoutMs 後に resolve、close の callback は `ERR_CLOSE_TIMEOUT`（callback なしなら `error` イベント、changeOptions でも `error`）、未完了 callback は `ERR_CANCELED`、ポートは閉じる。blackout あり・なしの両方。続く OS close の失敗は cause / B7 opening / reconnecting / closed では blackout しない / B8 changeOptions が旧ポートに全 0（`blackoutOnClose: true`）/ B9 `close(cb)`・`close(opts, cb)`・`close(イベント風オブジェクト)` の解釈 / B10 close 前に drain を呼ぶ
 - B11 あとから頼んだブラックアウト: `close(); close({blackout:true})`・`changeOptions(); close({blackout:true})`・`close(); open(); close({blackout:true})`・`close({blackout:false}); changeOptions()`（旧 blackoutOnClose が true）で全 0 を書く。書き込み中（`writeDelayMs`）の要求は採用、OS close 中（判断後）の要求は採用しない、open を取り消した要求は後の接続に影響しない
+- C1 OS の close が 2 秒を超えたら `ERR_CLOSE_FAILED`（cause の message は `OS close did not finish within 2000 ms`）で完了し、OS close は後で終わる / C2 `dispose()` は serialport が始めた close の待ちを 1 秒で打ち切る、自分で呼んだ OS close は 2 秒で打ち切る / C3 drain が返らない（`hangDrain`）と close の `timeoutMs` で `ERR_CLOSE_TIMEOUT`、ポートは閉じる
 - B12 OS close 失敗時、callback なし `close()` 2 回・`changeOptions({autoOpen:false})` + `close()` で `error` は 1 回。callback はそれぞれエラーを受け取る
 - LS1 `UsbProDMX.list()` がモックのポートを返す
 - T1 `test/types/usage.ts`（型付きリスナー、誤引数の `@ts-expect-error`、artnet-dmx 形の 2 引数 callback、Buffer を data に）

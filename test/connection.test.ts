@@ -268,6 +268,42 @@ describe("Connection loss", () => {
 		expect(disposed).toBe(true);
 		expect(openPorts()).toEqual([]);
 	});
+
+	it("C2: dispose() stops waiting for that OS close after 1 s", async () => {
+		const { connection, lost } = await connect();
+		control.closeDelayMs = 3000;
+		control.failWrite = enxio();
+		connection.submit(normalizeFrame(frame(1)), []);
+		await tick(0);
+		expect(lost).toHaveLength(1);
+		let disposed = false;
+		void connection.dispose().then(() => {
+			disposed = true;
+		});
+		await tick(990);
+		expect(disposed).toBe(false);
+		await tick(20);
+		expect(disposed).toBe(true);
+		// serialport is still closing the port.
+		expect(openPorts()).toEqual([PATH]);
+		await tick(2000);
+		expect(openPorts()).toEqual([]);
+	});
+
+	it("C2: dispose() gives up on an OS close after 2 s", async () => {
+		const { connection } = await connect();
+		control.closeDelayMs = 5000;
+		let disposed = false;
+		void connection.dispose().then(() => {
+			disposed = true;
+		});
+		await tick(1999);
+		expect(disposed).toBe(false);
+		await tick(1);
+		expect(disposed).toBe(true);
+		await tick(3000);
+		expect(openPorts()).toEqual([]);
+	});
 });
 
 describe("Connection shutdown", () => {

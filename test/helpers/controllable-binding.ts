@@ -23,6 +23,8 @@ export interface Control {
 	hangWrite: boolean;
 	/** When set, every close fails with this error and the port stays open. */
 	failClose: Error | null;
+	/** When true, drains never complete. */
+	hangDrain: boolean;
 	/** Binding-level ports in the order they were opened. */
 	ports: MockPortBinding[];
 	/** Stream-level SerialPort instances in the order they were created. */
@@ -42,6 +44,7 @@ function createControl(): Control {
 		writeDelayMs: 0,
 		hangWrite: false,
 		failClose: null,
+		hangDrain: false,
 		ports: [],
 		serialPorts: [],
 		log: [],
@@ -111,6 +114,7 @@ export const ControllableBinding: MockBindingInterface = {
 		};
 		port.drain = async () => {
 			control.log.push(`drain:${path}`);
+			if (control.hangDrain) return new Promise<void>(() => {});
 			return drain();
 		};
 		control.log.push(`open:${path}`);
