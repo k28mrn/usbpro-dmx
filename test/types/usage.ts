@@ -11,6 +11,7 @@ import {
 	type SendCallback,
 	type SendProps,
 	SendStatus,
+	UsbProDMX,
 	UsbProDMXError,
 } from "../../src/index";
 
@@ -70,7 +71,88 @@ const error = new UsbProDMXError(ErrorCode.canceled, "canceled", {
 });
 const errorCode: ErrorCode = error.code;
 
+// Class usage.
+const dmx = new UsbProDMX({ path: "/dev/tty.usbserial-0000" });
+dmx.send({ data: Buffer.alloc(512) });
+dmx.send({ universe: 0, data: new Uint8Array(24), callback: artnetStyle });
+dmx.send({
+	data: new Uint8Array(512),
+	callback: (sendStatus, message, sendError) => {
+		const s: SendStatus = sendStatus;
+		const m: string | undefined = message;
+		const e: Error | undefined = sendError;
+		void [s, m, e];
+	},
+});
+
+// @ts-expect-error data is required.
+dmx.send({ universe: 0 });
+
+// Typed listeners.
+dmx.on("open", (event) => {
+	const reconnected: boolean = event.reconnected;
+	void reconnected;
+});
+dmx.on("close", (event) => {
+	const disconnected: boolean = event.disconnected;
+	const willReconnect: boolean = event.willReconnect;
+	const lostError: Error | undefined = event.error;
+	void [disconnected, willReconnect, lostError];
+});
+dmx.once("reconnecting", ({ attempt, delayMs, error: reason }) => {
+	const values: [number, number, Error] = [attempt, delayMs, reason];
+	void values;
+});
+dmx.on("error", (reason) => {
+	const message: string = reason.message;
+	void message;
+});
+
+// @ts-expect-error the open event has no "attempt".
+dmx.on("open", (event) => event.attempt);
+
+// @ts-expect-error unknown events are rejected.
+dmx.on("data", () => {});
+
+// Promise-based methods.
+const opened: Promise<void> = dmx.open();
+const closedWithCallback: Promise<void> = dmx.close(closeCallback);
+const closedWithOptions: Promise<void> = dmx.close(closeOptions, closeCallback);
+const closedPlain: Promise<void> = dmx.close();
+const changed: Promise<void> = dmx.changeOptions({ path: "COM3" });
+
+// @ts-expect-error close options must be an object.
+dmx.close(true);
+
+// @ts-expect-error changeOptions requires an argument.
+dmx.changeOptions();
+
+// Bound methods can be destructured.
+const { open, close, changeOptions } = dmx;
+const bound: [Promise<void>, Promise<void>, Promise<void>] = [
+	open(),
+	close(),
+	changeOptions({}),
+];
+
+// Getters.
+const currentState: PortState = dmx.state;
+const isOpen: boolean = dmx.isOpen;
+const path: string = dmx.path;
+
+// @ts-expect-error state is read-only.
+dmx.state = PortState.open;
+
 void [
+	opened,
+	closedWithCallback,
+	closedWithOptions,
+	closedPlain,
+	changed,
+	bound,
+	currentState,
+	isOpen,
+	path,
 	fromBuffer,
 	fromUint8,
 	fromArray,

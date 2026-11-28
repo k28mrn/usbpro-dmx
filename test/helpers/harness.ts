@@ -1,7 +1,14 @@
 import { MockBinding } from "@serialport/binding-mock";
 import { expect, vi } from "vitest";
 import type { SendStatus } from "../../src/enums";
-import type { SendCallback } from "../../src/types";
+import type {
+	CloseEvent,
+	OpenEvent,
+	OptionsProps,
+	ReconnectingEvent,
+	SendCallback,
+} from "../../src/types";
+import { UsbProDMX } from "../../src/usbpro-dmx";
 import { control, resetControl } from "./controllable-binding";
 
 /** Default port path used by the tests. */
@@ -159,6 +166,107 @@ export function recorder(): CallbackRecorder {
 		calls.push({ status, message, error, arity: args.length });
 	};
 	return { callback, calls };
+}
+
+/** One event emitted by a UsbProDMX instance. */
+export type EventEntry =
+	| { name: "open"; event: OpenEvent }
+	| { name: "close"; event: CloseEvent }
+	| { name: "reconnecting"; event: ReconnectingEvent }
+	| { name: "error"; error: Error };
+
+/** Payload types of the events other than `error`. */
+interface EventPayloads {
+	/** Payload of `open`. */
+	open: OpenEvent;
+	/** Payload of `close`. */
+	close: CloseEvent;
+	/** Payload of `reconnecting`. */
+	reconnecting: ReconnectingEvent;
+}
+
+/** Records every event of a UsbProDMX instance, including `error`. */
+export class EventLog {
+	/** Events in emission order. */
+	readonly entries: EventEntry[] = [];
+	/** Payloads grouped by event name. */
+	readonly #payloads: { [K in keyof EventPayloads]: EventPayloads[K][] } = {
+		open: [],
+		close: [],
+		reconnecting: [],
+	};
+	/** Errors emitted with the `error` event. */
+	readonly errors: Error[] = [];
+
+	/**
+	 * Starts recording.
+	 * @param dmx - Instance to listen to.
+	 */
+	constructor(dmx: UsbProDMX) {
+		dmx.on("open", (event) => {
+			this.entries.push({ name: "open", event });
+			this.#payloads.open.push(event);
+		});
+		dmx.on("close", (event) => {
+			this.entries.push({ name: "close", event });
+			this.#payloads.close.push(event);
+		});
+		dmx.on("reconnecting", (event) => {
+			this.entries.push({ name: "reconnecting", event });
+			this.#payloads.reconnecting.push(event);
+		});
+		dmx.on("error", (error) => {
+			this.entries.push({ name: "error", error });
+			this.errors.push(error);
+		});
+	}
+
+	/** Names of the recorded events. */
+	get names(): EventEntry["name"][] {
+		return this.entries.map((entry) => entry.name);
+	}
+
+	/**
+	 * Payloads of one event type.
+	 * @param name - Event name other than `error`.
+	 */
+	of<K extends keyof EventPayloads>(name: K): EventPayloads[K][] {
+		return this.#payloads[name];
+	}
+}
+
+/** A UsbProDMX instance with its event log. */
+export interface DmxUnderTest {
+	/** Instance under test; closed by the harness after the test. */
+	dmx: UsbProDMX;
+	/** Events emitted by the instance. */
+	log: EventLog;
+}
+
+/**
+ * Creates a UsbProDMX instance on `PATH` (unless another path is given),
+ * records its events and closes it after the test.
+ * @param options - Constructor options.
+ */
+export function createDmx(options: OptionsProps = {}): DmxUnderTest {
+	const dmx = track(new UsbProDMX({ path: PATH, ...options }));
+	return { dmx, log: new EventLog(dmx) };
+}
+
+/**
+ * Sends data and records the callback calls.
+ * @param dmx - Instance to send to.
+ * @param data - Channel data.
+ * @param universe - Universe, if any.
+ */
+export function send(
+	dmx: UsbProDMX,
+	data: Uint8Array,
+	universe?: number,
+): CallbackRecorder {
+	const recorded = recorder();
+	dmx.send({ universe, data, callback: recorded.callback });
+	return recorded;
 }
 
 /**

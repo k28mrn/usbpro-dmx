@@ -11,7 +11,6 @@ import { UsbProDMXError } from "../src/errors";
 import { normalizeFrame } from "../src/packet";
 import { control, enoent, enxio } from "./helpers/controllable-binding";
 import {
-	createPorts,
 	frame,
 	framesOf,
 	openPorts,
@@ -40,7 +39,6 @@ interface Connected {
 async function connect(
 	options: Partial<ConnectionOptions> = {},
 ): Promise<Connected> {
-	createPorts();
 	const port = await attemptOpen(PATH, 250000);
 	const lost: UsbProDMXError[] = [];
 	const connection: Connection = new Connection(
@@ -59,7 +57,6 @@ async function connect(
 
 describe("attemptOpen", () => {
 	it("opens a port", async () => {
-		createPorts();
 		const port = await attemptOpen(PATH, 250000);
 		track({ close: () => closePort(port) });
 		expect(port.isOpen).toBe(true);
@@ -67,7 +64,6 @@ describe("attemptOpen", () => {
 	});
 
 	it("rejects with the open error", async () => {
-		createPorts();
 		control.failOpen = enoent();
 		await expect(attemptOpen(PATH, 250000)).rejects.toBe(control.failOpen);
 	});

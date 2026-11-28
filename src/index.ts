@@ -14,3 +14,4 @@ export type {
 	SendProps,
 	UsbProDMXEvents,
 } from "./types";
+export { UsbProDMX } from "./usbpro-dmx";

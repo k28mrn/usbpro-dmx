@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, vi } from "vitest";
-import { cleanupHarness } from "./helpers/harness";
+import { cleanupHarness, createPorts } from "./helpers/harness";
 
 // Every import of "serialport" (including the one in src/) gets a SerialPort
 // backed by the controllable mock binding.
@@ -35,6 +35,7 @@ vi.mock("serialport", async (importOriginal) => {
 
 beforeEach(() => {
 	vi.useFakeTimers();
+	createPorts();
 });
 
 afterEach(async () => {

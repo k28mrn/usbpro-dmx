@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import { buildPacket } from "../src/packet";
 import { control, enoent, enxio } from "./helpers/controllable-binding";
 import {
-	createPorts,
 	framesOf,
 	openPorts,
 	PATH,
@@ -46,7 +45,6 @@ function createSerialPort(path = PATH): SerialPort {
 
 describe("test harness", () => {
 	it("replaces serialport with the controllable binding", async () => {
-		createPorts();
 		const port = createSerialPort();
 		expect(control.serialPorts).toEqual([port]);
 		expect(await openPort(port)).toBeNull();
@@ -57,7 +55,6 @@ describe("test harness", () => {
 	});
 
 	it("records written packets", async () => {
-		createPorts();
 		const port = createSerialPort();
 		await openPort(port);
 		const frame = Uint8Array.from({ length: 24 }, (_, i) => i);
@@ -67,7 +64,6 @@ describe("test harness", () => {
 	});
 
 	it("delays open and close with the fake clock", async () => {
-		createPorts();
 		control.openDelayMs = 50;
 		control.closeDelayMs = 50;
 		const port = createSerialPort();
@@ -88,7 +84,6 @@ describe("test harness", () => {
 	});
 
 	it("fails opens and writes on demand", async () => {
-		createPorts();
 		control.failOpen = enoent();
 		const port = createSerialPort();
 		expect(await openPort(port)).toBe(control.failOpen);
