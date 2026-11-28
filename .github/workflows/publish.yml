@@ -100,6 +100,23 @@ jobs:
         with:
           name: package
 
+      # Only tar and Node.js itself: no dependency runs in this job.
+      - name: Check the package in the tarball
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          EXPECTED_NAME: usbpro-dmx
+        run: |
+          set -o pipefail
+          tar -xzOf "./${TARBALL}" package/package.json | node -e '
+            const { name, version } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            const expected = process.env.GITHUB_REF_NAME.replace(/^v/, "");
+            if (name !== process.env.EXPECTED_NAME || version !== expected) {
+              console.log(`::error::The tarball contains ${name}@${version}, expected ${process.env.EXPECTED_NAME}@${expected}.`);
+              process.exit(1);
+            }
+            console.log(`${name}@${version}`);
+          '
+
       # No token: npm authenticates with the OIDC token of this job and adds
       # provenance automatically. A tarball never runs lifecycle scripts;
       # --ignore-scripts only makes that explicit.

@@ -590,9 +590,11 @@ jobs:
     steps:                           # checkout と npm ci はしない（OIDC トークンがある間に依存のコードを動かさない）
       - uses: actions/setup-node@<SHA> # v7.1.0（node-version: 24、registry-url: "https://registry.npmjs.org"、キャッシュ無効）
       - uses: actions/download-artifact@<SHA> # v8.0.2（build の tarball）
+      - tarball の package/package.json を tar -xzOf で取り出し、node -e で name が usbpro-dmx・version がタグと一致するか検査（値は env 経由。外部の依存は使わない）
       - run: npm publish "./${TARBALL}" --ignore-scripts --access public --tag "${DIST_TAG}"
 ```
-- action はすべてコミット SHA で固定する（checkout v7.0.1、setup-node v7.1.0、upload-artifact v7.0.2、download-artifact v8.0.2）
+- action はすべてコミット SHA で固定する（checkout v7.0.1、setup-node v7.1.0、upload-artifact v7.0.2、download-artifact v8.0.2）。tarball の検査のために action は増やさない
+- `run` に `${{ }}` の式を直接展開しない。build ジョブの出力は env で渡し、タグは既定の環境変数 `GITHUB_REF_NAME` を読む
 - npm を更新するステップは置かない。Trusted Publishing は npm ≥11.5.1 が必要で、Node 24 同梱の npm（11.19）で足りる
 - トークンは使わない。npm は publish ジョブの OIDC トークンで認証し、公開リポジトリ・公開パッケージなら provenance を自動で付ける（`--provenance` / `publishConfig.provenance` は不要）。tarball の publish ではライフサイクルスクリプトは動かない（`--ignore-scripts` は明示のため）
 - 詳細と Trusted Publisher の登録手順は `docs/releasing.ja.md` を参照
@@ -803,13 +805,13 @@ fake timers には I/O のフェーズがないので再現できない。`vi.us
 12. `追加: README（英語・日本語）と CHANGELOG`
 13. `追加: CI と publish ワークフロー、dependabot`
 14. ユーザー作業（初回公開。詳細は `docs/releasing.ja.md`）
-    1. 実機確認（`docs/hardware-check.ja.md`）
-    2. CHANGELOG の 0.1.0 に日付を入れ、GitHub に push して CI が通るのを確認
-    3. `npm view usbpro-dmx` が E404 になる（名前が空いている）ことを確認
+    1. `npm view usbpro-dmx` が E404 になる（名前が空いている）ことを確認（GitHub リポジトリを作る前）
+    2. 実機確認（`docs/hardware-check.ja.md`）
+    3. CHANGELOG の 0.1.0 に日付を入れ、GitHub に push して CI が通るのを確認
     4. 手元で仮版 `0.1.0-rc.0` を `--tag next` で publish（Trusted Publisher の登録にはパッケージが registry に存在している必要があるため）
     5. 直後に Trusted Publisher を登録（Environment `npm`、Allowed actions で `npm publish` を許可）
     6. 登録から 48 時間以内に `v0.1.0` タグを push し、CI が OIDC と provenance 付きで publish（48 時間以内に最初の publish に成功しないと設定が失効する）
-    7. dist-tag（`latest` が `0.1.0`）を確認し、仮版 `0.1.0-rc.0` を deprecate
+    7. dist-tag（`latest` が `0.1.0`）を確認し、仮版を指したまま残る `next` を `npm dist-tag rm usbpro-dmx next` で消す。仮版 `0.1.0-rc.0` を deprecate
 
 ## A13. 実装時の落とし穴
 - port の `error` リスナーは外さない（未処理 error でプロセスが落ちる）

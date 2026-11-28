@@ -13,6 +13,7 @@
   4. バージョンに `-` を含むプレリリース（例: `0.2.0-beta.1`）は `next`、それ以外は `latest` の dist-tag を publish ジョブに渡します。
 - **publish ジョブ**（`environment: npm`、権限は `contents: read` と `id-token: write`）
   - リポジトリの checkout も `npm ci` もせず、build ジョブの tarball だけをダウンロードして `npm publish ./<tarball> --ignore-scripts --access public --tag <dist-tag>` を実行します。OIDC のトークンを扱うジョブで、依存パッケージのコードやスクリプトを一切動かさないためです。
+  - 公開の直前に、tarball の中の `package/package.json` の `name` が `usbpro-dmx`、`version` がタグ（先頭の `v` を除く）と一致することを、`tar` と Node の標準機能だけで検査します。一致しなければ公開せずに失敗します。
   - npm の認証は Trusted Publishing（OIDC）で行います。npm のトークンをリポジトリの secrets に置く必要はありません。
   - 公開リポジトリから公開パッケージを Trusted Publishing で公開すると、provenance（ビルド元の証明）が自動で付きます。`--provenance` や `publishConfig.provenance` は不要です。手元から出す仮版には provenance は付きません。
 
@@ -43,7 +44,17 @@
 - 手元の npm が 11.15.0 以上であること（`npm trust` を使う場合）。`npm --version` で確認する。
 - 手順 3〜5 は続けて行う。手順 4 で Trusted Publisher を登録してから 48 時間以内に手順 5 の CI の publish を成功させる必要があるため、時間に余裕があるときに始める。
 
-### 1. 実機確認と修正、CHANGELOG、push と CI
+### 1. パッケージ名が空いていることを確認する
+
+GitHub にリポジトリを作る前に確認します。
+
+```sh
+npm view usbpro-dmx
+```
+
+`npm error code E404`（`404 Not Found`）になれば、名前は空いています。ほかの人がすでに公開していたら、ここで止めて名前を考え直してください（リポジトリ名・package.json の `name`・`repository.url`・README などを変えることになるため、リポジトリを作る前に決めておきます）。
+
+### 2. 実機確認と修正、CHANGELOG、push と CI
 
 `docs/hardware-check.ja.md` に沿って、実機で 17 項目を確認します。すべて PASS（INFO・記録項目を除く）になったら、結果を記録します。失敗した項目があれば、修正してからやり直します。
 
@@ -76,17 +87,9 @@ gh run watch   # CI の完了を待つ
 
 CI（check ジョブと test マトリクス）がすべて成功することを確認します。README の CI バッジもここで有効になります。
 
-### 2. パッケージ名が空いていることを確認する
-
-```sh
-npm view usbpro-dmx
-```
-
-`npm error code E404`（`404 Not Found`）になれば、名前は空いています。ほかの人がすでに公開していたら、ここで止めて名前を考え直してください。
-
 ### 3. 手元から仮版を出す
 
-パッケージを registry に作るためだけの仮版 `0.1.0-rc.0` を、`next` の dist-tag で公開します。package.json と package-lock.json の変更はコミットせず、すぐに戻します。
+パッケージを registry に作るためだけの仮版 `0.1.0-rc.0` を、`next` の dist-tag で公開します。package.json と package-lock.json の変更はコミットせず、すぐに戻します。手順 1 から日にちが空いた場合は、先に `npm view usbpro-dmx` が E404 のままであることを確かめ直してください。
 
 ```sh
 npm login                                      # ブラウザで認証する
@@ -151,10 +154,13 @@ gh run watch
 ```sh
 npm view usbpro-dmx@0.1.0 dist.attestations   # provenance の predicateType（https://slsa.dev/provenance/v1）が出る
 npm dist-tag ls usbpro-dmx                    # latest: 0.1.0 になっていること
+npm dist-tag rm usbpro-dmx next               # 仮版を指したまま残る next を消す
+npm dist-tag ls usbpro-dmx                    # latest: 0.1.0 だけになっていること
 ```
 
 - npmjs.com のパッケージのページにも provenance（ビルド元の GitHub Actions の実行）が表示されることを確認します。
 - `latest` が `0.1.0` を指していなければ、`npm dist-tag add usbpro-dmx@0.1.0 latest` で直します。
+- `next` は手順 3 の仮版の公開で作られ、`0.1.0` を公開した後も `0.1.0-rc.0` を指したまま残ります。残すと `npm install usbpro-dmx@next` で仮版が入ってしまうので消します。dist-tag の操作は Trusted Publishing ではできないので、手元から（2FA のワンタイムパスワードを入力して）行います。次にプレリリースを公開すると、publish ワークフローが `next` を作り直します。
 - 任意で、仮版を非推奨にします（インストールしようとした人に警告が出ます）。
 
   ```sh
@@ -249,6 +255,7 @@ gh release create v0.1.1 --title v0.1.1 --notes "See CHANGELOG.md."
 | 症状 | 原因と対処 |
 |---|---|
 | 「Check that the tag matches package.json」で失敗 | タグと `version` が違う。`git push --delete origin v0.1.1` と `git tag -d v0.1.1` でタグを消し、正しいコミットに付け直す |
+| 「Check the package in the tarball」で失敗 | build ジョブが作った tarball の `name` か `version` が想定と違う。build ジョブの照合は通っているはずなので、pack の手順やアップロードした artifact を確認する |
 | build ジョブの `npm run check` が失敗 | main の状態に問題がある。修正をリリースし直す（同じバージョンのまま直すなら、タグを消して付け直す） |
 | publish ジョブが承認待ちのまま | Environment `npm` に必須の承認者がいる。実行画面の **Review deployments** で承認する |
 | publish で `ENEEDAUTH`（`Unable to authenticate`）/ `E404 Not Found` | Trusted Publisher の設定と実行が一致していない。Organization or user・Repository・Workflow filename・Environment name（大文字・小文字も）、Allowed actions に `npm publish` があるか、設定が失効していないか、package.json の `repository.url` を確認する |
