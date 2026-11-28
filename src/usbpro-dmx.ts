@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { SerialPort } from "serialport";
 import {
 	attemptOpen,
 	Connection,
@@ -28,6 +29,7 @@ import type {
 	CloseCallback,
 	CloseOptions,
 	OptionsProps,
+	PortInfo,
 	SendCallback,
 	SendProps,
 	UsbProDMXEvents,
@@ -75,6 +77,8 @@ type QueuedKind = "open" | "close";
 
 /** Parsed arguments of `close()`. */
 interface CloseRequest {
+	/** Write an all-zero frame before closing. */
+	blackout: boolean;
 	/** Upper bound for flushing, in milliseconds. */
 	timeoutMs: number;
 	/** Callback to report the result to. */
@@ -122,8 +126,13 @@ function isCanceled(error: unknown): boolean {
  * callback, and options are read only when they have the expected types.
  * @param first - Callback or options.
  * @param second - Callback when the first argument is options.
+ * @param blackoutOnClose - Default of `blackout`.
  */
-function parseCloseArgs(first: unknown, second: unknown): CloseRequest {
+function parseCloseArgs(
+	first: unknown,
+	second: unknown,
+	blackoutOnClose: boolean,
+): CloseRequest {
 	let options: Readonly<Record<string, unknown>> | undefined;
 	let callback: CloseCallback | undefined;
 	if (typeof first === "function") {
@@ -134,8 +143,10 @@ function parseCloseArgs(first: unknown, second: unknown): CloseRequest {
 		}
 		if (typeof second === "function") callback = second as CloseCallback;
 	}
+	const blackout = options?.blackout;
 	const timeoutMs = options?.timeoutMs;
 	return {
+		blackout: typeof blackout === "boolean" ? blackout : blackoutOnClose,
 		timeoutMs:
 			typeof timeoutMs === "number" &&
 			Number.isFinite(timeoutMs) &&
@@ -154,6 +165,14 @@ function parseCloseArgs(first: unknown, second: unknown): CloseRequest {
  * internal queue, so they can be called in any order without awaiting.
  */
 export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
+	/**
+	 * Lists the serial ports of the system, as reported by serialport.
+	 * A DMX USB Pro usually reports the FTDI vendor ID `0403`.
+	 */
+	static list(): Promise<PortInfo[]> {
+		return SerialPort.list();
+	}
+
 	#options: ResolvedOptions;
 	#state: PortState = PortState.closed;
 	#route: Route = "reject";
@@ -236,11 +255,19 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	 * Writes the frames accepted so far, then closes the port. Frames held
 	 * before the port opened are dropped with `ERR_CANCELED`.
 	 *
+	 * With `blackout` (default: the `blackoutOnClose` option), an all-zero
+	 * frame is written last, because the widget keeps outputting the last
+	 * frame after the port closes. It is written only from the open state.
+	 *
 	 * The returned promise never rejects. A close error goes to the callback,
 	 * or to the `error` event when no callback is given.
 	 */
 	close: CloseMethod = (first?: unknown, second?: unknown): Promise<void> => {
-		const request = parseCloseArgs(first, second);
+		const request = parseCloseArgs(
+			first,
+			second,
+			this.#options.blackoutOnClose,
+		);
 		this.#epoch++;
 		this.#dropHeld(canceledError("close() was called before the port opened."));
 		this.#stopReconnect(canceledError("close() stopped the reconnection."));
@@ -253,8 +280,11 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 			result = Promise.resolve(null);
 		} else {
 			if (this.#state !== PortState.closed) this.#state = PortState.closing;
-			const { timeoutMs } = request;
-			result = this.#enqueue(() => this.#runClose(timeoutMs), "close");
+			const { blackout, timeoutMs } = request;
+			result = this.#enqueue(
+				() => this.#runClose(blackout, timeoutMs),
+				"close",
+			);
 			this.#closeP = result;
 		}
 		return result.then((error) => this.#reportClose(error, request.callback));
@@ -270,6 +300,8 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	 */
 	changeOptions = (options: OptionsProps): Promise<void> => {
 		const next = resolveOptions(options, this.#options);
+		// The current port is closed with the settings it was opened with.
+		const blackout = this.#options.blackoutOnClose;
 		this.#options = next;
 		this.#epoch++;
 		this.#dropHeld(
@@ -287,7 +319,7 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 		}
 		const epoch = this.#epoch;
 		const closing = this.#enqueue(
-			() => this.#runClose(DEFAULT_CLOSE_TIMEOUT_MS),
+			() => this.#runClose(blackout, DEFAULT_CLOSE_TIMEOUT_MS),
 			reopen ? null : "close",
 		);
 		const closed = closing.then((error) => {
@@ -434,16 +466,17 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	/**
 	 * Queued part of closing: shuts the connection down and enters the
 	 * closed state.
+	 * @param blackout - Write an all-zero frame before closing.
 	 * @param timeoutMs - Upper bound for flushing.
 	 * @returns `null` on success, or the close error.
 	 */
-	async #runClose(timeoutMs: number): Promise<Error | null> {
+	async #runClose(blackout: boolean, timeoutMs: number): Promise<Error | null> {
 		const conn = this.#conn;
 		this.#conn = null;
 		let error: Error | null = null;
 		if (conn) {
 			this.#state = PortState.closing;
-			error = await conn.shutdown({ blackout: false, timeoutMs });
+			error = await conn.shutdown({ blackout, timeoutMs });
 		}
 		if (this.#state === PortState.closing) this.#state = PortState.closed;
 		if (conn) {

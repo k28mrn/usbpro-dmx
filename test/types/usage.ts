@@ -7,6 +7,7 @@ import {
 	type CloseOptions,
 	ErrorCode,
 	type OptionsProps,
+	type PortInfo,
 	PortState,
 	type SendCallback,
 	type SendProps,
@@ -143,6 +144,9 @@ const path: string = dmx.path;
 // @ts-expect-error state is read-only.
 dmx.state = PortState.open;
 
+// Static list().
+const ports: Promise<PortInfo[]> = UsbProDMX.list();
+
 void [
 	opened,
 	closedWithCallback,
@@ -153,6 +157,7 @@ void [
 	currentState,
 	isOpen,
 	path,
+	ports,
 	fromBuffer,
 	fromUint8,
 	fromArray,
