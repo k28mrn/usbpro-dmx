@@ -506,7 +506,7 @@ usbpro-dmx/
 	}
 }
 ```
-- `publishConfig.provenance` は入れない（初回の手動 publish が失敗するため。CI では Trusted Publishing が自動付与）
+- `publishConfig.provenance` は入れない（手元からの仮版の publish が失敗するため。CI では Trusted Publishing が自動付与）
 - `prepare` は置かない。`src` 同梱は sourceMap / declarationMap の参照先。`CHANGELOG.md` は npm が自動では同梱しないので `files` に明記する
 - README.md 内の README.ja.md へのリンクは GitHub の絶対 URL にする（npmjs.com 上でも辿れるように）
 - Biome: `npx biome init` で生成し、タブ・80 桁・ダブルクォート・末尾カンマ all・recommended、`useImportType` / `useExportType` / `useNodejsImportProtocol` を error、`dist` 除外
@@ -545,24 +545,36 @@ usbpro-dmx/
 ### publish（`publish.yml`）
 ```yaml
 on: { push: { tags: ["v*.*.*"] } }
-permissions: { contents: read, id-token: write }
+permissions: {}                      # ジョブごとに必要な権限だけを与える
+concurrency: { group: "publish-${{ github.ref }}", cancel-in-progress: false }
 jobs:
-  publish:
+  build:                             # 検査・ビルド・pack。このジョブからは publish できない
     runs-on: ubuntu-latest
+    permissions: { contents: read }
+    outputs: { skip, dist-tag, tarball }
     steps:
-      - uses: actions/checkout@<latest>
-      - uses: actions/setup-node@<latest>
-        with: { node-version: 24, registry-url: "https://registry.npmjs.org", cache: npm }
+      - uses: actions/checkout@<SHA> # v7.0.1（persist-credentials: false）
+      - uses: actions/setup-node@<SHA> # v7.1.0（node-version: 24、package-manager-cache: false）
+      - タグと package.json の version を照合（不一致なら失敗）。プレリリース（version に "-"）は dist-tag=next、それ以外は latest
+      - 公開済みなら skip=true（以降のステップと publish ジョブを飛ばす）
       - run: npm ci
-      - name: Tag must match package.json version
-        run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
-      - name: Skip if already published
-        id: exists
-        run: npm view "usbpro-dmx@${GITHUB_REF_NAME#v}" version && echo "skip=true" >> "$GITHUB_OUTPUT" || true
-      - if: steps.exists.outputs.skip != 'true'
-        run: npm publish   # prepublishOnly が check を実行。トークン不要（Trusted Publishing）
+      - run: npm run check
+      - npm pack --ignore-scripts で tarball を作り、actions/upload-artifact@<SHA>（v7.0.2）でアップロード
+  publish:
+    needs: build
+    if: needs.build.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    environment: npm                 # npmjs.com の Trusted Publisher の Environment 名と一致させる
+    permissions: { contents: read, id-token: write }
+    steps:                           # checkout と npm ci はしない（OIDC トークンがある間に依存のコードを動かさない）
+      - uses: actions/setup-node@<SHA> # v7.1.0（node-version: 24、registry-url: "https://registry.npmjs.org"、キャッシュ無効）
+      - uses: actions/download-artifact@<SHA> # v8.0.2（build の tarball）
+      - run: npm publish "./${TARBALL}" --ignore-scripts --access public --tag "${DIST_TAG}"
 ```
-- Trusted Publishing の設定手順（npmjs.com 側の登録、npm ≥11.5.1）は設定時に公式ドキュメントで確認
+- action はすべてコミット SHA で固定する（checkout v7.0.1、setup-node v7.1.0、upload-artifact v7.0.2、download-artifact v8.0.2）
+- npm を更新するステップは置かない。Trusted Publishing は npm ≥11.5.1 が必要で、Node 24 同梱の npm（11.19）で足りる
+- トークンは使わない。npm は publish ジョブの OIDC トークンで認証し、公開リポジトリ・公開パッケージなら provenance を自動で付ける（`--provenance` / `publishConfig.provenance` は不要）。tarball の publish ではライフサイクルスクリプトは動かない（`--ignore-scripts` は明示のため）
+- 詳細と Trusted Publisher の登録手順は `docs/releasing.ja.md` を参照
 - `dependabot.yml`: npm と github-actions を週次。`@types/node` のメジャー更新は ignore
 
 ## A9. テストケース
@@ -751,7 +763,14 @@ class SerialPort extends actual.SerialPortMock {
 11. `追加: examples と実機確認手順書`
 12. `追加: README（英語・日本語）と CHANGELOG`
 13. `追加: CI と publish ワークフロー、dependabot`
-14. ユーザー作業: 実機確認 → GitHub 公開 → 手動 `npm publish` → Trusted Publisher 登録 → `v0.1.0` タグ push
+14. ユーザー作業（初回公開。詳細は `docs/releasing.ja.md`）
+    1. 実機確認（`docs/hardware-check.ja.md`）
+    2. CHANGELOG の 0.1.0 に日付を入れ、GitHub に push して CI が通るのを確認
+    3. `npm view usbpro-dmx` が E404 になる（名前が空いている）ことを確認
+    4. 手元で仮版 `0.1.0-rc.0` を `--tag next` で publish（Trusted Publisher の登録にはパッケージが registry に存在している必要があるため）
+    5. 直後に Trusted Publisher を登録（Environment `npm`、Allowed actions で `npm publish` を許可）
+    6. 登録から 48 時間以内に `v0.1.0` タグを push し、CI が OIDC と provenance 付きで publish（48 時間以内に最初の publish に成功しないと設定が失効する）
+    7. dist-tag（`latest` が `0.1.0`）を確認し、仮版 `0.1.0-rc.0` を deprecate
 
 ## A13. 実装時の落とし穴
 - port の `error` リスナーは外さない（未処理 error でプロセスが落ちる）
