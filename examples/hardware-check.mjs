@@ -23,7 +23,10 @@
 // terminal. A Markdown table with the results and measurements is printed at
 // the end. The exit code is 1 when an item failed or the run was interrupted.
 // When an item throws or the run is interrupted, every port that is still
-// open is blacked out (all channels 0) and closed.
+// open is blacked out (all channels 0) and closed. An interrupted run also
+// turns the fixture off through a new instance when no port is open but the
+// fixture may still be lit (items 14 and 15). Pressing Ctrl+C again during
+// that cleanup exits at once, without that guarantee.
 
 import { spawn } from "node:child_process";
 import {
@@ -58,6 +61,10 @@ const MIB = 1024 * 1024;
 const EXIT_GUARD_MS = 5000;
 /** Waits before close() in item 10, so that close() lands in the OS open. */
 const OPEN_WAITS = ["setImmediate", 1, 2, 3, 5];
+/** How long abort() retries opening the port to turn the fixture off. */
+const ABORT_OPEN_RETRY_MS = 3000;
+/** Upper bound of that blackout: retries, the 5 s open limit and closing. */
+const ABORT_BLACKOUT_MS = 12_000;
 
 const USAGE = `Usage: node examples/hardware-check.mjs --path <port> [options]
 
@@ -97,6 +104,17 @@ const env = {};
 let rl;
 /** Set once the run is finishing or aborting. */
 let stopping = false;
+/** Set once abort() starts; a second Ctrl+C then exits at once. */
+let aborting = false;
+/** Set once abort() has turned the fixture off and closed the ports. */
+let cleanedUp = false;
+/**
+ * Set while the fixture may be lit although no instance is open: after the
+ * plain close() of item 14, and from the start of the child of item 15 until
+ * the item turns the fixture off. abort() then opens the port again to turn
+ * it off.
+ */
+let litWithoutInstance = false;
 /** Aborted when the run stops, so that every wait of an item ends at once. */
 const stopper = new AbortController();
 /**
@@ -152,14 +170,14 @@ async function main() {
 
 	rl = createInterface({ input: process.stdin, output: process.stdout });
 	rl.on("SIGINT", () => {
-		void abort("Interrupted by Ctrl+C");
+		onInterrupt("Interrupted by Ctrl+C");
 	});
 	// Ctrl+D or the end of piped input would leave a prompt waiting forever.
 	rl.on("close", () => {
 		void abort("Input closed");
 	});
 	process.on("SIGINT", () => {
-		void abort("Interrupted by SIGINT");
+		onInterrupt("Interrupted by SIGINT");
 	});
 	process.on("uncaughtException", (error) => {
 		void abort(`Uncaught exception: ${error.stack ?? error}`);
@@ -258,6 +276,29 @@ function finish() {
 }
 
 /**
+ * Handles Ctrl+C (or SIGINT): the first one aborts the run, a second one
+ * during the cleanup exits at once.
+ * @param {string} reason
+ */
+function onInterrupt(reason) {
+	if (!aborting) {
+		void abort(reason);
+		return;
+	}
+	if (!summaryPrinted) printSummary({ interrupted: true });
+	if (!cleanedUp) {
+		console.log(
+			"\nInterrupted again: exited without waiting for the cleanup. The fixture may still be lit and a port may still be open; turn the fixture off yourself (for example with examples/basic.mjs).",
+		);
+	}
+	// Exit once the lines above are flushed; piped output can be written
+	// asynchronously. The timer covers an output that never drains.
+	process.exitCode = 1;
+	process.stdout.write("", () => process.exit());
+	setTimeout(() => process.exit(), 500).unref();
+}
+
+/**
  * Stops the run, turns the fixture off, closes every port and prints what
  * was collected so far.
  * @param {string} reason
@@ -265,7 +306,9 @@ function finish() {
 async function abort(reason) {
 	if (stopping) return;
 	stopping = true;
+	aborting = true;
 	console.log(`\n${reason}. Turning the fixture off and closing ports...`);
+	console.log("(Press Ctrl+C again to exit without waiting.)");
 	if (current) {
 		current.status = "FAIL";
 		current.notes.push(reason.split("\n")[0] ?? reason);
@@ -277,8 +320,26 @@ async function abort(reason) {
 	stopper.abort();
 	await withTimeout(running ?? Promise.resolve(), 5000, undefined);
 	await withTimeout(closeAllLive(), 3000, undefined);
+	if (litWithoutInstance) {
+		console.log(
+			"No port is open, but the fixture may still be lit. Opening the port to turn it off...",
+		);
+		const done = await withTimeout(
+			blackoutThroughNewInstance("abort", ABORT_OPEN_RETRY_MS).then(
+				() => true,
+				(error) => {
+					log(`could not turn the fixture off: ${errorText(error)}`);
+					return false;
+				},
+			),
+			ABORT_BLACKOUT_MS,
+			false,
+		);
+		if (!done) console.log("The fixture may still be lit.");
+	}
+	cleanedUp = true;
 	rl?.close();
-	printSummary();
+	printSummary({ interrupted: true });
 	endProcess(1);
 }
 
@@ -924,11 +985,10 @@ async function itemBlackout() {
 	await expectSuccess(second.dmx, frame(255), "frame");
 	await sleep(1000);
 	await closeDmx(second.dmx);
+	litWithoutInstance = true;
 	await confirm("Is the fixture still lit after a plain close()?");
 
-	// Clean up: nothing was sent on this instance, so 512 zeros are written.
-	const cleanup = await openDmx(baseOptions(), "item14-cleanup");
-	await closeDmx(cleanup.dmx, { blackout: true });
+	await blackoutThroughNewInstance("item14-cleanup", 0);
 }
 
 /**
@@ -948,6 +1008,7 @@ async function itemExitWithoutClose() {
 	if (args.reconnect) childArgs.push("--reconnect");
 
 	log("Starting a child process that sends a frame and never calls close().");
+	litWithoutInstance = true;
 	const startedAt = performance.now();
 	// The signal kills the child if the run stops, so it cannot hold the port.
 	const child = spawn(process.execPath, childArgs, {
@@ -1011,6 +1072,7 @@ async function itemExitWithoutClose() {
 	await retryOpen(reopen.dmx, 12_000);
 	check(true, "the port can be opened again after the child exited");
 	await closeDmx(reopen.dmx, { blackout: true });
+	litWithoutInstance = false;
 }
 
 /**
@@ -1189,17 +1251,55 @@ async function closeDmx(dmx, options = {}) {
 async function closeAllLive() {
 	const instances = [...live];
 	live.clear();
+	let blackedOut = false;
 	await Promise.all(
-		instances.map((dmx) =>
-			dmx.close({ blackout: true, timeoutMs: 1000 }, (error) => {
-				if (!error) return;
+		instances.map((dmx) => {
+			// The blackout is written only from the open state.
+			const wasOpen = dmx.isOpen;
+			return dmx.close({ blackout: true, timeoutMs: 1000 }, (error) => {
+				if (!error) {
+					if (wasOpen) blackedOut = true;
+					return;
+				}
 				// For example ERR_CLOSE_TIMEOUT: the blackout may not be written.
 				const message = `closing a leftover port: ${errorText(error)}`;
 				log(message);
 				current?.notes.push(message);
-			}),
-		),
+			});
+		}),
 	);
+	if (blackedOut) litWithoutInstance = false;
+}
+
+/**
+ * Opens a new instance only to turn the fixture off, for when it may be lit
+ * but no instance is open (item 14 after a plain close(), and abort()).
+ * Nothing is sent on the new instance, so close({ blackout: true }) writes
+ * 512 zeros. Unlike openDmx(), it also works while the run is stopping.
+ * @param {string} label
+ * @param {number} retryMs How long to retry open(), for example while a
+ *   port that was just released is still locked.
+ */
+async function blackoutThroughNewInstance(label, retryMs) {
+	const dmx = new UsbProDMX({ path: args.path, autoOpen: false });
+	new Recorder(dmx, label);
+	live.add(dmx);
+	const deadline = performance.now() + retryMs;
+	for (;;) {
+		try {
+			await dmx.open();
+			break;
+		} catch (error) {
+			if (performance.now() >= deadline) {
+				live.delete(dmx);
+				throw error;
+			}
+			// Not tied to `stopper`: abort() calls this after stopping.
+			await delay(250);
+		}
+	}
+	await closeDmx(dmx, { blackout: true });
+	litWithoutInstance = false;
 }
 
 /**
@@ -1576,8 +1676,10 @@ async function pause(message) {
 
 /**
  * Prints the environment and the result table in Markdown.
+ * @param {{ interrupted?: boolean }} [options] `interrupted`: the run was
+ *   aborted, so the overall result is INTERRUPTED whatever the items say.
  */
-function printSummary() {
+function printSummary({ interrupted = false } = {}) {
 	console.log("\n## usbpro-dmx hardware check\n");
 	for (const [key, value] of Object.entries(env)) {
 		console.log(`- ${key}: ${value}`);
@@ -1598,9 +1700,9 @@ function printSummary() {
 		console.log(`| ${cells.join(" | ")} |`);
 	}
 	const failed = results.filter((result) => result.status === "FAIL").length;
-	console.log(
-		`\nOverall: ${failed === 0 ? "PASS" : `FAIL (${failed} item(s))`}`,
-	);
+	let overall = failed === 0 ? "PASS" : `FAIL (${failed} item(s))`;
+	if (interrupted) overall = "INTERRUPTED";
+	console.log(`\nOverall: ${overall}`);
 	// Anything logged later (a late event, for example) would end up below
 	// the table that is pasted into the record.
 	summaryPrinted = true;
