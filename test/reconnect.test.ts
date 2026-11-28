@@ -1,0 +1,356 @@
+import { describe, expect, it, vi } from "vitest";
+import { ErrorCode, PortState, SendStatus } from "../src/enums";
+import { UsbProDMXError } from "../src/errors";
+import type { OptionsProps } from "../src/types";
+import { control, enoent, enxio } from "./helpers/controllable-binding";
+import {
+	type CallbackRecorder,
+	createDmx,
+	type DmxUnderTest,
+	frame,
+	framesAt,
+	framesOf,
+	openPorts,
+	PATH,
+	PATH_B,
+	send,
+	settle,
+	tick,
+} from "./helpers/harness";
+
+/**
+ * Returns the error code reported to a recorder.
+ * @param recorded - Recorder to read.
+ */
+function errorCode(recorded: CallbackRecorder): string | undefined {
+	const error = recorded.calls[0]?.error;
+	return error instanceof UsbProDMXError ? error.code : undefined;
+}
+
+/**
+ * Creates an open instance without keep-alive and writes frame(1).
+ * @param options - Extra options.
+ */
+async function openWithFrame(
+	options: OptionsProps = {},
+): Promise<DmxUnderTest> {
+	const created = createDmx({ keepAliveMs: 0, ...options });
+	await tick(0);
+	send(created.dmx, frame(1));
+	await tick(0);
+	expect(framesOf(0)).toEqual([frame(1)]);
+	return created;
+}
+
+/**
+ * Makes the next write fail like an unplugged device and sends a frame.
+ * @param dmx - Instance under test.
+ * @param absent - Also make reopening fail, as if the device is still gone.
+ * @param value - Channel value of the frame whose write fails.
+ */
+async function unplug(
+	{ dmx }: DmxUnderTest,
+	absent = true,
+	value = 2,
+): Promise<CallbackRecorder> {
+	control.failWrite = enxio();
+	if (absent) control.failOpen = enoent();
+	const sent = send(dmx, frame(value));
+	await tick(0);
+	return sent;
+}
+
+/** Makes the device available again. */
+function replug(): void {
+	control.failWrite = null;
+	control.failOpen = null;
+}
+
+describe("disconnection without reconnect", () => {
+	it("R1: fails the write, emits close once and can be reopened", async () => {
+		const created = await openWithFrame();
+		const { dmx, log } = created;
+		const sent = await unplug(created, false);
+		expect(errorCode(sent)).toBe(ErrorCode.disconnected);
+		expect(sent.calls[0]?.error?.cause).toBe(control.failWrite);
+		expect(dmx.state).toBe(PortState.closed);
+		expect(log.names).toEqual(["open", "close"]);
+		expect(log.of("close")[0]).toEqual({
+			disconnected: true,
+			willReconnect: false,
+			error: expect.objectContaining({ code: ErrorCode.disconnected }),
+		});
+		await tick(1000);
+		expect(log.names).toEqual(["open", "close"]);
+		replug();
+		await settle(dmx.open());
+		const again = send(dmx, frame(2));
+		await tick(0);
+		expect(again.calls[0]?.status).toBe(SendStatus.success);
+		expect(framesOf(1)).toEqual([frame(2)]);
+		expect(log.names).toEqual(["open", "close", "open"]);
+	});
+});
+
+describe("automatic reconnection", () => {
+	it("R2: retries after 500, 1000, 2000, 4000, 5000 and 5000 ms", async () => {
+		const created = await openWithFrame({ reconnect: true });
+		const { dmx, log } = created;
+		await unplug(created);
+		expect(dmx.state).toBe(PortState.reconnecting);
+		expect(log.names).toEqual(["open", "close", "reconnecting"]);
+		expect(log.of("close")[0]).toMatchObject({
+			disconnected: true,
+			willReconnect: true,
+		});
+		const delays = [500, 1000, 2000, 4000, 5000, 5000];
+		for (const [index, delayMs] of delays.entries()) {
+			expect(log.of("reconnecting")[index]).toMatchObject({
+				attempt: index + 1,
+				delayMs,
+			});
+			await tick(delayMs - 1);
+			expect(log.of("reconnecting")).toHaveLength(index + 1);
+			await tick(1);
+			expect(log.of("reconnecting")).toHaveLength(index + 2);
+		}
+		const events = log.of("reconnecting");
+		expect(events[0]?.error).toMatchObject({ code: ErrorCode.disconnected });
+		expect(events[1]?.error).toMatchObject({
+			code: ErrorCode.openFailed,
+			cause: control.failOpen,
+		});
+		expect(log.errors).toEqual([]);
+		await settle(dmx.close());
+	});
+
+	it("R3: reopens and writes the last frame automatically", async () => {
+		const created = await openWithFrame({ reconnect: true });
+		const { dmx, log } = created;
+		await unplug(created);
+		await tick(500);
+		replug();
+		await tick(1000);
+		expect(dmx.state).toBe(PortState.open);
+		expect(log.names).toEqual([
+			"open",
+			"close",
+			"reconnecting",
+			"reconnecting",
+			"open",
+		]);
+		expect(log.of("open")[1]).toEqual({ reconnected: true });
+		expect(framesOf(1)).toEqual([frame(2)]);
+	});
+
+	it("R4: fails sends while reconnecting and writes the newest frame on recovery", async () => {
+		const created = await openWithFrame({ reconnect: true });
+		const { dmx } = created;
+		await unplug(created);
+		const during = [send(dmx, frame(3)), send(dmx, frame(4))];
+		await tick(0);
+		for (const sent of during) {
+			expect(errorCode(sent)).toBe(ErrorCode.notOpen);
+		}
+		replug();
+		await tick(500);
+		expect(dmx.state).toBe(PortState.open);
+		expect(framesOf(1)).toEqual([frame(4)]);
+		// The restored frame is the comparison base.
+		const same = send(dmx, frame(4));
+		await tick(0);
+		expect(same.calls[0]?.status).toBe(SendStatus.noChange);
+	});
+
+	it("R5: writes nothing on recovery when nothing was sent", async () => {
+		const { dmx, log } = createDmx({ reconnect: true });
+		await tick(0);
+		control.serialPorts[0]?.emit("error", new Error("EIO"));
+		expect(dmx.state).toBe(PortState.reconnecting);
+		await tick(500);
+		expect(log.names).toEqual(["open", "close", "reconnecting", "open"]);
+		expect(framesOf(1)).toEqual([]);
+	});
+
+	it("R6: close() stops reconnecting without another close event", async () => {
+		const created = await openWithFrame({ reconnect: true });
+		const { dmx, log } = created;
+		await unplug(created);
+		const waiting = dmx.open().then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		await settle(dmx.close());
+		expect(dmx.state).toBe(PortState.closed);
+		expect(vi.getTimerCount()).toBe(0);
+		expect(await waiting).toMatchObject({ code: ErrorCode.canceled });
+		await tick(10000);
+		expect(log.names).toEqual(["open", "close", "reconnecting"]);
+		expect(openPorts()).toEqual([]);
+	});
+
+	it("R7: close() during an attempt closes the port it opened", async () => {
+		const created = await openWithFrame({ reconnect: true });
+		const { dmx, log } = created;
+		await unplug(created, false);
+		control.failWrite = null;
+		control.openDelayMs = 100;
+		await tick(550);
+		expect(control.log.filter((entry) => entry.startsWith("open"))).toEqual([
+			`open:${PATH}`,
+		]);
+		const closing = dmx.close();
+		await settle(closing);
+		expect(control.ports).toHaveLength(2);
+		expect(openPorts()).toEqual([]);
+		expect(framesOf(1)).toEqual([]);
+		expect(log.names).toEqual(["open", "close", "reconnecting"]);
+	});
+
+	it("R8: changeOptions() stops reconnecting and opens the new path normally", async () => {
+		const created = await openWithFrame({ reconnect: true });
+		const { dmx, log } = created;
+		await unplug(created);
+		control.failOpen = null;
+		await settle(dmx.changeOptions({ path: PATH_B }));
+		expect(dmx.state).toBe(PortState.open);
+		expect(log.names).toEqual(["open", "close", "reconnecting", "open"]);
+		expect(log.of("open")[1]).toEqual({ reconnected: false });
+		expect(framesAt(PATH_B)).toEqual([]);
+		await tick(10000);
+		expect(log.names).toHaveLength(4);
+	});
+
+	it("R9: gives up after maxAttempts with ERR_RECONNECT_FAILED", async () => {
+		const created = await openWithFrame({ reconnect: { maxAttempts: 3 } });
+		const { dmx, log } = created;
+		await unplug(created);
+		const waiting = dmx.open().then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		await tick(500 + 1000 + 2000);
+		expect(dmx.state).toBe(PortState.closed);
+		expect(log.names).toEqual([
+			"open",
+			"close",
+			"reconnecting",
+			"reconnecting",
+			"reconnecting",
+			"error",
+		]);
+		const error = log.errors[0] as UsbProDMXError;
+		expect(error.code).toBe(ErrorCode.reconnectFailed);
+		expect(error.cause).toMatchObject({
+			code: ErrorCode.openFailed,
+			cause: control.failOpen,
+		});
+		expect(await waiting).toBe(error);
+		expect(vi.getTimerCount()).toBe(0);
+		const sent = send(dmx, frame(5));
+		await tick(0);
+		expect(errorCode(sent)).toBe(ErrorCode.notOpen);
+	});
+
+	it("R10: open() during reconnection resolves on recovery", async () => {
+		const created = await openWithFrame({ reconnect: true });
+		const { dmx } = created;
+		await unplug(created);
+		let opened = false;
+		void dmx.open().then(() => {
+			opened = true;
+		});
+		await tick(500);
+		expect(opened).toBe(false);
+		replug();
+		await tick(1000);
+		expect(opened).toBe(true);
+		expect(dmx.isOpen).toBe(true);
+	});
+
+	it("R11: the first attempt waits for the old port to be released", async () => {
+		const created = await openWithFrame({ reconnect: true });
+		const { dmx, log } = created;
+		control.closeDelayMs = 800;
+		await unplug(created, false);
+		control.failWrite = null;
+		await tick(500);
+		expect(openPorts()).toEqual([PATH]);
+		await tick(320);
+		expect(dmx.state).toBe(PortState.open);
+		expect(log.of("reconnecting")).toHaveLength(1);
+		expect(log.of("open")[1]).toEqual({ reconnected: true });
+		expect(control.log.filter((entry) => entry.startsWith("open"))).toEqual([
+			`open:${PATH}`,
+			`open:${PATH}`,
+		]);
+		expect(framesOf(1)).toEqual([frame(2)]);
+	});
+
+	it("R12: treats an error event of the port as a loss, notified once", async () => {
+		const { dmx, log } = createDmx({ reconnect: true });
+		await tick(0);
+		const port = control.serialPorts[0];
+		port?.emit("error", new Error("EIO"));
+		port?.emit("error", new Error("EIO again"));
+		port?.emit("close");
+		expect(log.names).toEqual(["open", "close", "reconnecting"]);
+		expect(log.of("close")[0]?.error?.cause).toEqual(new Error("EIO"));
+		await tick(500);
+		expect(dmx.state).toBe(PortState.open);
+		expect(openPorts()).toEqual([PATH]);
+	});
+
+	it("R12: treats a close of the port by the OS as a loss", async () => {
+		const { dmx, log } = createDmx({ reconnect: true });
+		await tick(0);
+		control.serialPorts[0]?.close();
+		await tick(0);
+		expect(log.names).toEqual(["open", "close", "reconnecting"]);
+		await tick(500);
+		expect(dmx.state).toBe(PortState.open);
+		expect(log.names).toEqual(["open", "close", "reconnecting", "open"]);
+	});
+
+	it("R13: restarts the backoff after a recovery", async () => {
+		const created = await openWithFrame({ reconnect: true });
+		const { log } = created;
+		await unplug(created);
+		await tick(500);
+		await tick(1000);
+		replug();
+		await tick(2000);
+		expect(log.of("open")).toHaveLength(2);
+		await unplug(created, true, 3);
+		expect(log.of("reconnecting").map((event) => event.attempt)).toEqual([
+			1, 2, 3, 1,
+		]);
+		expect(log.of("reconnecting").at(-1)?.delayMs).toBe(500);
+	});
+
+	it("does not schedule an attempt when a close listener closes", async () => {
+		const created = await openWithFrame({ reconnect: true });
+		const { dmx, log } = created;
+		dmx.once("close", () => {
+			void dmx.close();
+		});
+		await unplug(created);
+		expect(dmx.state).toBe(PortState.closing);
+		await settle(dmx.close());
+		expect(dmx.state).toBe(PortState.closed);
+		expect(log.names).toEqual(["open", "close"]);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("keeps the reconnect settings captured at the loss", async () => {
+		const created = await openWithFrame({
+			reconnect: { initialDelayMs: 100, factor: 3, maxDelayMs: 1000 },
+		});
+		const { log } = created;
+		await unplug(created);
+		await tick(100 + 300 + 900 + 1000);
+		expect(log.of("reconnecting").map((event) => event.delayMs)).toEqual([
+			100, 300, 900, 1000, 1000,
+		]);
+	});
+});

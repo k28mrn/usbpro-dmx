@@ -15,9 +15,14 @@ import {
 	noPathError,
 	notOpenError,
 	openFailedError,
+	reconnectFailedError,
 	UsbProDMXError,
 } from "./errors";
-import { type ResolvedOptions, resolveOptions } from "./options";
+import {
+	type ResolvedOptions,
+	type ResolvedReconnectOptions,
+	resolveOptions,
+} from "./options";
 import { frameEquals, isValidFrameData, normalizeFrame } from "./packet";
 import type {
 	CloseCallback,
@@ -33,8 +38,9 @@ import type {
  * - `reject`: fail with `ERR_NOT_OPEN`.
  * - `hold`: keep the newest frame and its callbacks until the port opens.
  * - `conn`: write through the open connection.
+ * - `retain`: keep the newest frame for reconnection, fail the callback.
  */
-type Route = "reject" | "hold" | "conn";
+type Route = "reject" | "hold" | "conn" | "retain";
 
 /** Newest frame accepted while the port is not open. */
 interface Held {
@@ -42,6 +48,26 @@ interface Held {
 	frame: Uint8Array;
 	/** Callbacks settled when the frame is written or dropped. */
 	callbacks: SendCallback[];
+}
+
+/** Settles a promise returned by `open()` during reconnection. */
+interface Waiter {
+	/** Resolves the promise. */
+	resolve: () => void;
+	/** Rejects the promise. */
+	reject: (error: Error) => void;
+}
+
+/** State of the automatic reconnection after a loss. */
+interface ReconnectState {
+	/** Number of the scheduled or running attempt (1-based). */
+	attempt: number;
+	/** Timer of the scheduled attempt. */
+	timer: NodeJS.Timeout | null;
+	/** `open()` calls waiting for the reconnection. */
+	waiters: Waiter[];
+	/** Backoff settings captured when the loss happened. */
+	options: ResolvedReconnectOptions;
 }
 
 /** Kind of the newest lifecycle operation queued by a public method. */
@@ -144,6 +170,8 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	#queuedToken: object | null = null;
 	#openP: Promise<void> | null = null;
 	#closeP: Promise<Error | null> | null = null;
+	/** Non-null only in the reconnecting state. */
+	#rc: ReconnectState | null = null;
 
 	/**
 	 * Creates a controller. When `path` is set and `autoOpen` is not false,
@@ -180,12 +208,21 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	 * Opens the port. Resolves when it is open; rejects with
 	 * `ERR_NO_PATH`, `ERR_OPEN_FAILED` or `ERR_CANCELED` (superseded by
 	 * `close()` or `changeOptions()`). Never emits `error`.
+	 *
+	 * While reconnecting, it waits for the reconnection instead, and rejects
+	 * with `ERR_RECONNECT_FAILED` when reconnection gives up.
 	 */
 	open = (): Promise<void> => {
 		if (this.#options.path === "") return Promise.reject(noPathError());
 		if (this.#queued === "open" && this.#openP) return this.#openP;
 		if (this.#queued === null && this.#state === PortState.open) {
 			return Promise.resolve();
+		}
+		const rc = this.#rc;
+		if (this.#state === PortState.reconnecting && rc) {
+			return new Promise((resolve, reject) => {
+				rc.waiters.push({ resolve, reject });
+			});
 		}
 		this.#route = "hold";
 		if (this.#state === PortState.closed) this.#state = PortState.opening;
@@ -206,6 +243,7 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 		const request = parseCloseArgs(first, second);
 		this.#epoch++;
 		this.#dropHeld(canceledError("close() was called before the port opened."));
+		this.#stopReconnect(canceledError("close() stopped the reconnection."));
 		this.#route = "reject";
 		let result: Promise<Error | null>;
 		if (this.#queued === "close" && this.#closeP) {
@@ -236,6 +274,9 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 		this.#epoch++;
 		this.#dropHeld(
 			canceledError("changeOptions() was called before the port opened."),
+		);
+		this.#stopReconnect(
+			canceledError("changeOptions() stopped the reconnection."),
 		);
 		const reopen = next.autoOpen && next.path !== "";
 		this.#route = reopen ? "hold" : "reject";
@@ -271,6 +312,8 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	 *
 	 * - Data equal to the last accepted frame reports `noChange`.
 	 * - Before the port opens, the newest frame is held and written on open.
+	 * - While reconnecting, the newest frame is kept and written when the
+	 *   port is back, but the callback reports `ERR_NOT_OPEN`.
 	 * - Frames sent while a write is in flight are merged; `success` means
 	 *   that the frame, or a newer frame that replaced it, reached the driver.
 	 * @param props - Universe (must be 0), data (1 to 512 bytes) and callback.
@@ -312,6 +355,9 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 				};
 				return;
 			}
+			case "retain":
+				this.#held = { frame: normalizeFrame(data), callbacks: [] };
+				break;
 			case "reject":
 				break;
 		}
@@ -421,16 +467,123 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 		// While closing, #runClose() owns the connection and reports the loss.
 		if (conn !== this.#conn || this.#state !== PortState.open) return;
 		this.#conn = null;
-		// Release the port before any later open of the same path.
+		const restore = conn.latestFrame;
+		// Release the port before any later open of the same path, including
+		// the first reconnect attempt.
 		this.#enqueue(() => conn.dispose()).catch(rethrowAsync);
-		this.#state = PortState.closed;
-		this.#route = "reject";
-		this.#held = null;
-		this.#emitSafe("close", {
-			disconnected: true,
-			willReconnect: false,
-			error,
+		const reconnect = this.#options.reconnect;
+		if (!reconnect) {
+			this.#state = PortState.closed;
+			this.#route = "reject";
+			this.#held = null;
+			this.#emitSafe("close", {
+				disconnected: true,
+				willReconnect: false,
+				error,
+			});
+			return;
+		}
+		const rc: ReconnectState = {
+			attempt: 0,
+			timer: null,
+			waiters: [],
+			options: reconnect,
+		};
+		this.#state = PortState.reconnecting;
+		this.#route = "retain";
+		this.#held = restore ? { frame: restore, callbacks: [] } : null;
+		this.#rc = rc;
+		this.#emitSafe("close", { disconnected: true, willReconnect: true, error });
+		// A close listener may have stopped the reconnection already.
+		if (this.#rc === rc) this.#scheduleReconnect(rc, error);
+	}
+
+	/**
+	 * Schedules the next reconnect attempt, or gives up after `maxAttempts`
+	 * consecutive failures.
+	 * @param rc - Current reconnection state.
+	 * @param lastError - Error of the loss or of the previous attempt.
+	 */
+	#scheduleReconnect(rc: ReconnectState, lastError: Error): void {
+		rc.attempt += 1;
+		const { initialDelayMs, maxDelayMs, factor, maxAttempts } = rc.options;
+		if (rc.attempt > maxAttempts) {
+			this.#state = PortState.closed;
+			this.#route = "reject";
+			this.#held = null;
+			this.#rc = null;
+			const error = reconnectFailedError(rc.attempt - 1, lastError);
+			for (const waiter of rc.waiters) waiter.reject(error);
+			this.#emitSafe("error", error);
+			return;
+		}
+		const delayMs = Math.min(
+			maxDelayMs,
+			initialDelayMs * factor ** (rc.attempt - 1),
+		);
+		const epoch = this.#epoch;
+		rc.timer = setTimeout(() => {
+			rc.timer = null;
+			this.#enqueue(() => this.#reconnectAttempt(rc, epoch)).catch(
+				rethrowAsync,
+			);
+		}, delayMs);
+		this.#emitSafe("reconnecting", {
+			attempt: rc.attempt,
+			delayMs,
+			error: lastError,
 		});
+	}
+
+	/**
+	 * Queued reconnect attempt: reopens the same path and restores the newest
+	 * frame, unless close() or changeOptions() stopped the reconnection.
+	 * @param rc - Reconnection state that scheduled the attempt.
+	 * @param epoch - Epoch when the attempt was scheduled.
+	 */
+	async #reconnectAttempt(rc: ReconnectState, epoch: number): Promise<void> {
+		const stale = (): boolean =>
+			epoch !== this.#epoch ||
+			this.#rc !== rc ||
+			this.#state !== PortState.reconnecting;
+		if (stale()) return;
+		const { path, baudRate } = this.#options;
+		let port: Awaited<ReturnType<typeof attemptOpen>>;
+		try {
+			port = await attemptOpen(path, baudRate);
+		} catch (cause) {
+			if (!stale()) this.#scheduleReconnect(rc, openFailedError(path, cause));
+			return;
+		}
+		if (stale()) {
+			await closePort(port);
+			return;
+		}
+		const conn = new Connection(port, this.#options, (lost, error) =>
+			this.#onConnLost(lost, error),
+		);
+		this.#rc = null;
+		this.#conn = conn;
+		this.#state = PortState.open;
+		this.#route = "conn";
+		const held = this.#held;
+		this.#held = null;
+		if (held) conn.submit(held.frame, held.callbacks);
+		for (const waiter of rc.waiters) waiter.resolve();
+		this.#emitSafe("open", { reconnected: true });
+	}
+
+	/**
+	 * Stops the automatic reconnection, if any.
+	 * @param error - Error for `open()` calls waiting for the reconnection.
+	 */
+	#stopReconnect(error: UsbProDMXError): void {
+		const rc = this.#rc;
+		if (!rc) return;
+		this.#rc = null;
+		if (rc.timer) clearTimeout(rc.timer);
+		rc.timer = null;
+		for (const waiter of rc.waiters) waiter.reject(error);
 	}
 
 	/**
