@@ -5,6 +5,38 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Frames sent faster than the widget outputs them no longer pile up in the
+  OS buffer. A write used to complete as soon as the operating system had
+  taken the bytes, so sending 512-channel frames at 60 fps (the widget
+  outputs about 40 per second) made the output fall further and further
+  behind; after 20 seconds, `close()` took more than 10 seconds to flush.
+  Each write now waits until the serial driver has drained it, so the
+  writes follow the pace of the widget and frames sent meanwhile are merged
+  into the newest one, whatever the output rate or the channel count.
+
+### Changed
+
+- `success` now means that the frame, or a newer frame that replaced it,
+  was written and the serial driver has drained it to the widget, instead
+  of "handed to the serial driver". It arrives about one output cycle of
+  the widget after the send (tens of milliseconds for 512 channels) instead
+  of about 1 ms.
+- `writeTimeoutMs` covers the write and the drain that follows it, and a
+  failed drain is treated as a loss of the port (`ERR_DISCONNECTED`), like
+  a failed write. The time limits still start over when a write or a drain
+  completed while the application blocked the event loop.
+- While frames keep being sent, each open port keeps one thread of the
+  libuv thread pool mostly busy with the drain.
+- `minIntervalMs` is no longer needed to keep pace with the widget; use it
+  only to send less often.
+- The `ERR_CANCELED` message for frames cut off by a `close()` timeout is
+  now "close() timed out before the write completed.", since such a frame
+  may already have reached the operating system.
+
 ## [0.1.1] - 2026-12-16
 
 ### Fixed

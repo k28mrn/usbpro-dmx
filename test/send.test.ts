@@ -177,6 +177,29 @@ describe("send while open", () => {
 		]);
 	});
 
+	it("S25: sending faster than the widget outputs keeps the writes at its pace", async () => {
+		const { dmx } = await openDmx();
+		// The widget outputs about 38 frames per second (26 ms per frame), and
+		// the application sends 60 frames per second for one second.
+		control.drainDelayMs = 26;
+		const results: CallbackRecorder[] = [];
+		for (let i = 1; i <= 60; i++) {
+			results.push(send(dmx, frame(i)));
+			await tick(16);
+		}
+		// Each write waits for the drain of the previous one, so the frames
+		// in between are merged instead of piling up in the OS buffer.
+		const written = framesOf(0);
+		expect(written.length).toBeLessThanOrEqual(Math.ceil((60 * 16) / 26) + 1);
+		expect(written.length).toBeGreaterThanOrEqual(Math.floor((60 * 16) / 26));
+		// The last frame is complete within two drains of the last send.
+		await tick(52);
+		expect(framesOf(0).at(-1)).toEqual(frame(60));
+		expect(results.flatMap(statuses)).toEqual(
+			Array.from({ length: 60 }, () => SendStatus.success),
+		);
+	});
+
 	it("S15: with minIntervalMs 25, B at 5 ms and C at 10 ms become C at 25 ms", async () => {
 		const { dmx } = await openDmx(25);
 		send(dmx, frame(1));

@@ -46,6 +46,10 @@ export interface OptionsProps {
 	 * Minimum interval between the starts of two writes, in milliseconds.
 	 * Frames sent within the interval are merged and only the newest one is
 	 * written at the end of the interval. Default: `0` (no throttling).
+	 *
+	 * Not needed to keep up with the widget: each write waits until the
+	 * driver has drained the previous one, so the writes already follow the
+	 * pace of the widget. Use it only to cap the write rate further.
 	 */
 	minIntervalMs?: number;
 	/**
@@ -55,9 +59,10 @@ export interface OptionsProps {
 	 */
 	keepAliveMs?: number;
 	/**
-	 * Time limit of one write, in milliseconds. A write (including a
-	 * keep-alive write) that neither completes nor fails within this time is
-	 * treated as a loss of the port: `close` is emitted with
+	 * Time limit of one write, in milliseconds. It covers the write and the
+	 * drain that follows it. A write (including a keep-alive write) that
+	 * neither completes nor fails within this time is treated as a loss of
+	 * the port: `close` is emitted with
 	 * `disconnected: true` and an `ERR_DISCONNECTED` error whose `cause` is an
 	 * Error named `"TimeoutError"`. Not applied while closing, where the
 	 * `timeoutMs` of `close()` applies instead. `0` disables it.

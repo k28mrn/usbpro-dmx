@@ -180,6 +180,60 @@ describe("Connection writes", () => {
 		expect(connection.latestFrame).toEqual(frame(2));
 	});
 
+	it("S24: writes the next frame only after the drain of the previous one", async () => {
+		const { connection } = await connect();
+		// The widget takes 30 ms to consume each frame.
+		control.drainDelayMs = 30;
+		const [a, b, c] = [recorder(), recorder(), recorder()];
+		connection.submit(normalizeFrame(frame(1)), [a.callback]);
+		await tick(5);
+		connection.submit(normalizeFrame(frame(2)), [b.callback]);
+		await tick(5);
+		connection.submit(normalizeFrame(frame(3)), [c.callback]);
+		await tick(19);
+		// Still draining frame 1: it is not complete, and nothing else is
+		// handed to the OS.
+		expect(framesOf(0)).toEqual([frame(1)]);
+		expect(a.calls).toEqual([]);
+		await tick(1);
+		expect(a.calls.map((call) => call.status)).toEqual([SendStatus.success]);
+		// Frame 2 was merged into frame 3, which is written right away.
+		expect(framesOf(0)).toEqual([frame(1), frame(3)]);
+		expect(b.calls).toEqual([]);
+		await tick(30);
+		expect(framesOf(0)).toEqual([frame(1), frame(3)]);
+		for (const { calls } of [b, c]) {
+			expect(calls.map((call) => call.status)).toEqual([SendStatus.success]);
+		}
+		expect(control.log.filter((entry) => !entry.startsWith("open"))).toEqual([
+			`write:${PATH}`,
+			`drain:${PATH}`,
+			`write:${PATH}`,
+			`drain:${PATH}`,
+		]);
+	});
+
+	it("S26: waits for the longer of minIntervalMs and the drain", async () => {
+		const { connection } = await connect({ minIntervalMs: 25 });
+		// The drain of frame 1 (40 ms) outlasts the throttle (25 ms).
+		control.drainDelayMs = 40;
+		connection.submit(normalizeFrame(frame(1)), []);
+		await tick(5);
+		connection.submit(normalizeFrame(frame(2)), []);
+		await tick(33);
+		expect(framesOf(0)).toEqual([frame(1)]);
+		// The drain of frame 2 (5 ms) is shorter than the throttle.
+		control.drainDelayMs = 5;
+		await tick(2);
+		expect(framesOf(0)).toEqual([frame(1), frame(2)]);
+		connection.submit(normalizeFrame(frame(3)), []);
+		// Frame 2 started at 40 ms, so frame 3 waits until 65 ms.
+		await tick(24);
+		expect(framesOf(0)).toEqual([frame(1), frame(2)]);
+		await tick(1);
+		expect(framesOf(0)).toEqual([frame(1), frame(2), frame(3)]);
+	});
+
 	it("S15: throttles write starts to minIntervalMs and writes the newest", async () => {
 		const { connection } = await connect({ minIntervalMs: 25 });
 		connection.submit(normalizeFrame(frame(1)), []);
@@ -237,6 +291,16 @@ describe("Connection keep-alive", () => {
 		expect(framesOf(0)).toHaveLength(2);
 	});
 
+	it("K9: counts the keep-alive interval from the end of the drain", async () => {
+		const { connection } = await connect({ keepAliveMs: 1000 });
+		control.drainDelayMs = 300;
+		connection.submit(normalizeFrame(frame(7)), []);
+		await tick(1299);
+		expect(framesOf(0)).toHaveLength(1);
+		await tick(1);
+		expect(framesOf(0)).toHaveLength(2);
+	});
+
 	it("K6/K8: reports a failed keep-alive write as a loss without callbacks", async () => {
 		const { connection, lost } = await connect({ keepAliveMs: 1000 });
 		const { callback, calls } = recorder();
@@ -274,6 +338,45 @@ describe("Connection loss", () => {
 		expect(connection.latestFrame).toEqual(frame(2));
 		// Frames submitted after the loss are ignored.
 		connection.submit(normalizeFrame(frame(3)), []);
+		await settle(connection.dispose());
+		expect(openPorts()).toEqual([]);
+	});
+
+	it("W9: does not drain a write that completes after the watchdog fired", async () => {
+		const { connection, lost } = await connect({ writeTimeoutMs: 100 });
+		control.writeDelayMs = 300;
+		connection.submit(normalizeFrame(frame(1)), []);
+		await tick(100);
+		expect(lost).toHaveLength(1);
+		// Nobody has released the port yet, so the late write succeeds.
+		await tick(200);
+		expect(framesOf(0)).toEqual([frame(1)]);
+		expect(control.log).toEqual([`open:${PATH}`, `write:${PATH}`]);
+		await settle(connection.dispose());
+	});
+
+	it("treats a write completed while the port closes by itself as a loss", async () => {
+		const { connection, lost } = await connect();
+		control.writeDelayMs = 100;
+		control.closeDelayMs = 500;
+		const { callback, calls } = recorder();
+		connection.submit(normalizeFrame(frame(1)), [callback]);
+		await tick(10);
+		// serialport (or another holder) starts an OS close that ends later.
+		control.serialPorts[0]?.close();
+		await tick(90);
+		// The write succeeded, but the closing port cannot be drained.
+		expect(framesOf(0)).toEqual([frame(1)]);
+		expect(lost).toHaveLength(1);
+		expect(lost[0]?.cause).toEqual(new Error("Port closed before the drain"));
+		expect(calls[0]?.error).toMatchObject({ code: ErrorCode.disconnected });
+		expect(control.log.filter((entry) => entry.startsWith("drain"))).toEqual(
+			[],
+		);
+		expect(control.serialPorts[0]?.listenerCount("open")).toBe(0);
+		// The close event that follows is not reported again.
+		await tick(500);
+		expect(lost).toHaveLength(1);
 		await settle(connection.dispose());
 		expect(openPorts()).toEqual([]);
 	});
@@ -383,9 +486,11 @@ describe("Connection shutdown", () => {
 		const { connection } = await connect();
 		connection.submit(normalizeFrame(frame(1)), []);
 		await settle(connection.shutdown({ blackout: false, timeoutMs: 1000 }));
+		// The write is drained, and the shutdown drains once more at the end.
 		expect(control.log).toEqual([
 			`open:${PATH}`,
 			`write:${PATH}`,
+			`drain:${PATH}`,
 			`drain:${PATH}`,
 			`close:${PATH}`,
 		]);
@@ -428,6 +533,33 @@ describe("Connection shutdown", () => {
 			expect.objectContaining({ code: ErrorCode.canceled }),
 			expect.objectContaining({ code: ErrorCode.canceled }),
 		]);
+		expect(openPorts()).toEqual([]);
+	});
+
+	it("B13: does not drain a write that completes after the shutdown gave up", async () => {
+		const { connection } = await connect();
+		// The write completes at 500 ms, after the shutdown gave up at 300 ms
+		// and while the OS close is still in progress.
+		control.writeDelayMs = 500;
+		control.closeDelayMs = 1000;
+		const { callback, calls } = recorder();
+		connection.submit(normalizeFrame(frame(1)), [callback]);
+		const result = await settle(
+			connection.shutdown({ blackout: false, timeoutMs: 300 }),
+		);
+		expect((result as UsbProDMXError).code).toBe(ErrorCode.closeTimeout);
+		expect(calls.map((call) => call.error)).toEqual([
+			expect.objectContaining({ code: ErrorCode.canceled }),
+		]);
+		expect(framesOf(0)).toEqual([frame(1)]);
+		// The abandoned write is not drained. A drain of the closing port would
+		// wait for an "open" event that never comes.
+		expect(control.log).toEqual([
+			`open:${PATH}`,
+			`write:${PATH}`,
+			`close:${PATH}`,
+		]);
+		expect(control.serialPorts[0]?.listenerCount("open")).toBe(0);
 		expect(openPorts()).toEqual([]);
 	});
 

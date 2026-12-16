@@ -178,6 +178,37 @@ describe("time limits and a blocked event loop (real timers)", () => {
 		]);
 	});
 
+	it("EL10: a write is not lost when the event loop blocks during its drain", async () => {
+		const { dmx, log } = createDmx({
+			keepAliveMs: 0,
+			writeTimeoutMs: LIMIT_MS,
+		});
+		await settle(dmx.open());
+		blockDuring("drain");
+		const sent = send(dmx, frame(1));
+		expect(await statusOf(sent)).toBe(SendStatus.success);
+		await tick(LIMIT_MS);
+		expect(log.of("close")).toEqual([]);
+		expect(dmx.state).toBe(PortState.open);
+	});
+
+	it("EL11: a drain that really hangs is still treated as lost after a block", async () => {
+		const { dmx, log } = createDmx({
+			keepAliveMs: 0,
+			writeTimeoutMs: LIMIT_MS,
+		});
+		await settle(dmx.open());
+		control.hangDrain = true;
+		// The write completes during the block, so the time limit starts over
+		// for the drain, which then never completes.
+		const sent = send(dmx, frame(1));
+		blockEventLoop(BLOCK_MS);
+		expect(await statusOf(sent)).toBe(SendStatus.error);
+		expect(log.of("close")).toMatchObject([
+			{ disconnected: true, error: { cause: { name: "TimeoutError" } } },
+		]);
+	});
+
 	it("EL5: the open time limit accepts an open that completed during a block", async () => {
 		// Continue after I/O, like the other tests after opening: the timers of
 		// the next loop iteration then run before the poll for I/O.
@@ -212,6 +243,29 @@ describe("time limits and a blocked event loop (real timers)", () => {
 		expect(log.of("close")).toEqual([
 			{ disconnected: false, willReconnect: false },
 		]);
+	});
+
+	it("EL12: the close time limit accepts a flush whose drain completed during a block", async () => {
+		const { dmx } = createDmx({ keepAliveMs: 0 });
+		await settle(dmx.open());
+		// The event loop blocks while frame(1) is drained. The drain counts as
+		// progress only when it completes, so the remaining steps get a new
+		// time limit.
+		const first = send(dmx, frame(1));
+		const second = send(dmx, frame(2));
+		blockDuring("drain");
+		const results: (Error | null | undefined)[] = [];
+		await settle(
+			dmx.close({ blackout: true, timeoutMs: LIMIT_MS }, (error) => {
+				results.push(error);
+			}),
+		);
+		expect(results).toEqual([null]);
+		expect([await statusOf(first), await statusOf(second)]).toEqual([
+			SendStatus.success,
+			SendStatus.success,
+		]);
+		expect(framesOf(0)).toEqual([frame(1), frame(2), frame(0)]);
 	});
 
 	it("EL7: a drain that really hangs still exceeds the close time limit after a block", async () => {

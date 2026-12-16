@@ -2,7 +2,10 @@
 export const SendStatus = {
 	/** The frame equals the last accepted frame, so nothing was written. */
 	noChange: "noChange",
-	/** The frame, or a newer frame that replaced it, reached the serial driver. */
+	/**
+	 * The frame, or a newer frame that replaced it, was written and the
+	 * serial driver has drained it to the widget.
+	 */
 	success: "success",
 	/** The frame was rejected or could not be written. */
 	error: "error",

@@ -400,7 +400,8 @@ export class UsbProDMX extends EventEmitter<UsbProDMXEvents> {
 	 * - While reconnecting, the newest frame is kept and written when the
 	 *   port is back, but the callback reports `ERR_NOT_OPEN`.
 	 * - Frames sent while a write is in flight are merged; `success` means
-	 *   that the frame, or a newer frame that replaced it, reached the driver.
+	 *   that the frame, or a newer frame that replaced it, was written and
+	 *   the serial driver has drained it to the widget.
 	 * @param props - Universe (must be 0), data (1 to 512 bytes) and callback.
 	 */
 	send(props: SendProps): void {
