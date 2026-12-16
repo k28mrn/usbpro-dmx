@@ -29,8 +29,10 @@ npm run build
 
 ```sh
 node examples/list.mjs
-node examples/list.mjs --json   # pnpId や locationId も含めた全項目
+node examples/list.mjs --json
 ```
+
+- `--json` を付けると、`pnpId` や `locationId` も含めた全項目を出します。
 
 DMX USB Pro は FTDI のチップを使っているため、`vendorId` が `0403`、`productId` が `6001` になります。ほかの FTDI 製アダプタも同じ ID なので、`manufacturer`（macOS / Linux では `ENTTEC`、Windows では `FTDI` になることが多い）と `serialNumber` でも見分けてください。
 
@@ -80,10 +82,9 @@ node examples/hardware-check.mjs --path <port> --set "1=255,6=255"
   - 後始末の途中でもう一度 Ctrl+C を押すと、後始末を待たずにすぐ終了します（終了コード 1）。この場合は消灯もポートを閉じることも保証されないので、その旨が表示されます。灯体が点灯したままなら、`examples/basic.mjs` を実行して Ctrl+C で終了するなどして消灯してください。
 - 項目の途中で例外が起きた場合（イベント待ちのタイムアウトなど）も、その項目を FAIL にし、開いているポートを消灯してから閉じて、次の項目に進みます。
 - 出力を `| tee result.log` のようにパイプで保存しても、結果表の最後まで残ります。
-- 項目 17 を除く全項目の所要時間は 15〜20 分ほどです。項目 17 は既定で 30 分かかるため、別に実行してもかまいません。
+- 項目 17 を除く全項目の所要時間は 15〜20 分ほどです。項目 17 は既定で 30 分かかるため、次のように別に実行してもかまいません（`--expose-gc` を付けるとメモリの計測が安定します）。
 
 ```sh
-# 項目 17 だけを実行する（--expose-gc を付けるとメモリの計測が安定する）
 node --expose-gc examples/hardware-check.mjs --path <port> --set "1=255,6=255" --only 17
 ```
 
@@ -233,15 +234,19 @@ node --expose-gc examples/hardware-check.mjs --path <port> --set "1=255,6=255" -
 - **目的**: peerDependencies に含めている serialport 12 と 13 の両方で、主要な挙動が変わらないことを確かめる。
 - **手順**: スクリプトは現在の serialport のバージョンを表示するだけです（INFO）。次のように、バージョンを切り替えて項目 3・8・12 を 1 回ずつ実行します。`--no-save` なので package.json と package-lock.json は変わりません。serialport は実行時に読み込まれるため、`npm run build` のやり直しは不要です。
 
-```sh
-# serialport 12 に切り替える
-npm i --no-save serialport@12
-npm ls serialport   # 12.x になっていることを確認
-node examples/hardware-check.mjs --path <port> --set "1=255,6=255" --only 3,8,12
+serialport 12 に切り替えて実行します。`npm ls serialport` で 12.x になっていることを確認してから、スクリプトを実行します。
 
-# serialport 13 に戻す（lockfile どおりに入れ直す）
+```sh
+npm i --no-save serialport@12
+npm ls serialport
+node examples/hardware-check.mjs --path <port> --set "1=255,6=255" --only 3,8,12
+```
+
+serialport 13 に戻して（lockfile どおりに入れ直して）実行します。`npm ls serialport` で 13.x に戻っていることを確認してから、スクリプトを実行します。
+
+```sh
 npm ci
-npm ls serialport   # 13.x に戻っていることを確認
+npm ls serialport
 node examples/hardware-check.mjs --path <port> --set "1=255,6=255" --only 3,8,12
 ```
 
