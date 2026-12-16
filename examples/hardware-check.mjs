@@ -515,17 +515,56 @@ async function itemShortFrames() {
 }
 
 /**
- * Item 7: 1000-frame bursts and 200 Hz streams, with and without throttling.
+ * Item 7: 1000-frame bursts and 200 Hz streams, with and without throttling,
+ * and the time close() takes right after a stream.
  */
 async function itemThroughput() {
 	const first = await openDmx(baseOptions(), "item7");
 	await measureThroughput(first.dmx, "minIntervalMs 0");
-	await closeDmx(first.dmx);
+	await measureCloseBacklog(first.dmx, "minIntervalMs 0");
 
 	const throttled = { ...baseOptions(), minIntervalMs: 25 };
 	const second = await openDmx(throttled, "item7-throttled");
 	await measureThroughput(second.dmx, "minIntervalMs 25");
-	await closeDmx(second.dmx, { blackout: true });
+	await measureCloseBacklog(second.dmx, "minIntervalMs 25", {
+		blackout: true,
+	});
+}
+
+/**
+ * Streams at 200 Hz for 2 s, closes right away and checks that close() does
+ * not wait for frames left in the OS buffer. The callbacks of send() alone
+ * cannot show such a backlog: before usbpro-dmx waited for the drain, a
+ * write completed as soon as the OS had taken the bytes, and the output
+ * fell behind by seconds while every callback returned in 1 ms.
+ * @param {UsbProDMX} dmx
+ * @param {string} label
+ * @param {{ blackout?: boolean }} [options]
+ */
+async function measureCloseBacklog(dmx, label, options = {}) {
+	log(`${label}: streaming at 200 Hz for 2 s, then closing right away.`);
+	const stream = startAnimation(dmx, 200);
+	await sleep(2000);
+	// stop() stops sending at once; close() writes what is left.
+	const streamStopped = stream.stop();
+	const startedAt = performance.now();
+	/** @type {Error | null | undefined} */
+	let closeError;
+	// A long time limit, so that a backlog is measured instead of cut off.
+	await dmx.close({ ...options, timeoutMs: 15_000 }, (error) => {
+		closeError = error;
+	});
+	const closeMs = performance.now() - startedAt;
+	live.delete(dmx);
+	await streamStopped;
+	metric(`${label} close after streaming`, formatMs(closeMs));
+	check(
+		!closeError && closeMs < 500,
+		`${label}: close() right after streaming had no backlog to flush`,
+		closeError
+			? `${label}: close() right after streaming failed after ${formatMs(closeMs)}: ${errorText(closeError)}`
+			: `${label}: close() right after streaming took ${formatMs(closeMs)} (expected within 500 ms; frames were left in the OS buffer)`,
+	);
 }
 
 /**
@@ -1918,7 +1957,8 @@ function describeEvent(name, payload) {
 /**
  * Describes how a lost port was detected, from the `cause` of the error in a
  * `close` event: the write watchdog (`writeTimeoutMs`, cause TimeoutError)
- * or an error from the port (a failed write, cause EIO / ENXIO and so on).
+ * or an error from the port (a failed write or drain, cause EIO / ENXIO,
+ * or an error without a code whose message ends with "cannot drain").
  * @param {any} payload `close` event payload.
  */
 function describeDetection(payload) {

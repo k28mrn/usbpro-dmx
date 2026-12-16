@@ -30,6 +30,13 @@ export interface Control {
 	/** When true, drains never complete. */
 	hangDrain: boolean;
 	/**
+	 * Delay of every drain, in milliseconds: the time the widget takes to
+	 * consume the written frame.
+	 */
+	drainDelayMs: number;
+	/** When set, every drain fails with this error. */
+	failDrain: Error | null;
+	/**
 	 * When true, open, write, drain and close each wait for a request on the
 	 * libuv thread pool, like the native bindings. Their results then reach
 	 * JavaScript in the poll phase of the event loop instead of on the next
@@ -62,6 +69,8 @@ function createControl(): Control {
 		hangWrite: false,
 		failClose: null,
 		hangDrain: false,
+		drainDelayMs: 0,
+		failDrain: null,
 		realIo: false,
 		duringIo: null,
 		ports: [],
@@ -152,7 +161,9 @@ export const ControllableBinding: MockBindingInterface = {
 		port.drain = async () => {
 			control.log.push(`drain:${path}`);
 			if (control.hangDrain) return new Promise<void>(() => {});
+			if (control.drainDelayMs > 0) await delay(control.drainDelayMs);
 			await realIo("drain");
+			if (control.failDrain) throw control.failDrain;
 			return drain();
 		};
 		control.log.push(`open:${path}`);

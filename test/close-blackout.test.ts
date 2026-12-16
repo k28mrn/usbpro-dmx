@@ -216,10 +216,13 @@ describe("blackout", () => {
 		const { dmx } = await openDmx();
 		send(dmx, frame(1));
 		await settle(dmx.close({ blackout: true }));
+		// Every write is drained before the next one, and once more at the end.
 		expect(control.log).toEqual([
 			`open:${PATH}`,
 			`write:${PATH}`,
+			`drain:${PATH}`,
 			`write:${PATH}`,
+			`drain:${PATH}`,
 			`drain:${PATH}`,
 			`close:${PATH}`,
 		]);

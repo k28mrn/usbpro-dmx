@@ -186,6 +186,54 @@ describe("write watchdog", () => {
 		expect(dmx.state).toBe(PortState.closed);
 	});
 
+	it("W7: treats a drain that does not complete in 2 s as a loss", async () => {
+		const { dmx, log } = createDmx({ keepAliveMs: 0 });
+		await tick(0);
+		control.hangDrain = true;
+		const sent = send(dmx, frame(1));
+		// The write and its drain share one time limit.
+		await tick(1999);
+		expect(dmx.state).toBe(PortState.open);
+		expect(sent.calls).toEqual([]);
+		await tick(1);
+		expect(dmx.state).toBe(PortState.closed);
+		expect(log.of("close")[0]).toMatchObject({
+			disconnected: true,
+			willReconnect: false,
+			error: {
+				code: ErrorCode.disconnected,
+				cause: watchdogCause(2000),
+			},
+		});
+		expect(sent.calls[0]?.error).toMatchObject({
+			code: ErrorCode.disconnected,
+		});
+		await tick(0);
+		expect(openPorts()).toEqual([]);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("W8: treats a failed drain as a loss and closes the port", async () => {
+		const { dmx, log } = createDmx({ keepAliveMs: 0 });
+		await tick(0);
+		control.failDrain = enxio();
+		const sent = send(dmx, frame(1));
+		await tick(0);
+		expect(dmx.state).toBe(PortState.closed);
+		expect(log.of("close")[0]).toMatchObject({
+			disconnected: true,
+			willReconnect: false,
+			error: { code: ErrorCode.disconnected, cause: control.failDrain },
+		});
+		expect(sent.calls[0]?.error).toMatchObject({
+			code: ErrorCode.disconnected,
+		});
+		// serialport does not close the port after a failed drain by itself.
+		await tick(0);
+		expect(openPorts()).toEqual([]);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it("W5: writeTimeoutMs 0 disables the watchdog", async () => {
 		const { dmx, log } = createDmx({ keepAliveMs: 0, writeTimeoutMs: 0 });
 		await tick(0);

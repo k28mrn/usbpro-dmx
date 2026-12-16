@@ -44,8 +44,9 @@ export interface PortHandle {
 		callback: (error: Error | null | undefined) => void,
 	): boolean;
 	/**
-	 * Waits until the driver has transmitted the written bytes.
-	 * @param callback - Called when done.
+	 * Waits until the driver has transmitted the written bytes, that is,
+	 * until its output buffer is empty.
+	 * @param callback - Called when done or failed.
 	 */
 	drain(callback: (error: Error | null) => void): void;
 	/**
@@ -304,7 +305,10 @@ export interface ConnectionOptions {
 	minIntervalMs: number;
 	/** Keep-alive interval in milliseconds, `0` when disabled. */
 	keepAliveMs: number;
-	/** Time limit of one write in milliseconds, `0` when disabled. */
+	/**
+	 * Time limit of one write including its drain, in milliseconds, `0` when
+	 * disabled.
+	 */
 	writeTimeoutMs: number;
 }
 
@@ -336,10 +340,12 @@ export type WrittenHandler = (connection: Connection) => void;
 /**
  * Owns one open serial port and writes frames to it.
  *
- * At most one write is in flight. Frames submitted meanwhile are merged into
- * a single pending job, so the queue on the Node side never exceeds one
- * frame. The callbacks of a replaced frame are settled by the write of the
- * frame that replaced it.
+ * At most one write is in flight. A write is complete only once the driver
+ * has drained it, so the next frame is not handed to the OS before the
+ * widget has taken the previous one. Frames submitted meanwhile are merged
+ * into a single pending job, so neither the Node side nor the OS buffer ever
+ * holds more than one frame, however fast frames are sent. The callbacks of
+ * a replaced frame are settled by the write of the frame that replaced it.
  */
 export class Connection {
 	/** Open port owned by this connection. */
@@ -348,7 +354,7 @@ export class Connection {
 	readonly #minIntervalMs: number;
 	/** Effective keep-alive interval in milliseconds, `0` when disabled. */
 	readonly #keepAliveMs: number;
-	/** Time limit of one write in milliseconds, `0` when disabled. */
+	/** Time limit of one write and its drain in ms, `0` when disabled. */
 	readonly #writeTimeoutMs: number;
 	/** Reports an unexpected loss to the owner. */
 	readonly #onLost: LostHandler;
@@ -370,8 +376,13 @@ export class Connection {
 	#keepAliveTimer: NodeJS.Timeout | null = null;
 	/** Watchdog of the write in flight; see #armWriteTimer(). */
 	#writeTimer: Deadline | null = null;
-	/** Number of successful writes; the progress of a shutdown's flush. */
-	#completedWrites = 0;
+	/**
+	 * Number of completed I/O steps (each write and each drain that
+	 * succeeded). The progress of the write watchdog and of a shutdown's
+	 * flush: a write completed during a block of the event loop starts a
+	 * drain, which cannot complete before the time limit is checked.
+	 */
+	#ioSteps = 0;
 	/** Resolvers of `#idle()` waiting for nothing to be in flight or pending. */
 	#idleWaiters: (() => void)[] = [];
 	/** Set by shutdown() and dispose(); disables throttling and keep-alive. */
@@ -485,12 +496,12 @@ export class Connection {
 			const finished = await withTimeout(
 				this.#flush(),
 				options.timeoutMs,
-				() => this.#completedWrites,
+				() => this.#ioSteps,
 			);
 			if (!finished) {
 				timedOut = true;
 				this.#abandon(
-					canceledError("close() timed out before the frame was written."),
+					canceledError("close() timed out before the write completed."),
 				);
 			}
 		}
@@ -546,7 +557,7 @@ export class Connection {
 		this.#armWriteTimer(job);
 		try {
 			this.#port.write(buildPacket(job.frame), (error) =>
-				this.#onWriteDone(job, error ?? null),
+				this.#onOsWriteDone(job, error ?? null),
 			);
 		} catch (error) {
 			this.#onWriteDone(
@@ -557,9 +568,50 @@ export class Connection {
 	}
 
 	/**
-	 * Handles the end of a write.
+	 * Handles the end of the OS write of a job, and waits for the driver to
+	 * drain it before the job counts as written.
+	 *
+	 * The OS write completes as soon as the bytes are in the OS buffer. If the
+	 * next write started then, frames sent faster than the widget outputs them
+	 * would pile up in that buffer, and the output would fall further and
+	 * further behind. Waiting for the drain keeps the writes at the pace of
+	 * the widget, and frames sent meanwhile are merged into the pending job.
 	 * @param job - Job that was written.
 	 * @param error - Write error, if any.
+	 */
+	#onOsWriteDone(job: Job, error: Error | null): void {
+		// Do not drain a failed write, or a job abandoned meanwhile by a loss
+		// or a shutdown timeout (#onWriteDone() ignores it).
+		if (error || this.#inFlight !== job) {
+			this.#onWriteDone(job, error);
+			return;
+		}
+		// drain() would never call back on a port that is not open. This port
+		// is closing without us (serialport, or someone holding the port), so
+		// the frame may never reach the widget: treat it as a loss, which the
+		// port's close event would report anyway.
+		if (!this.#port.isOpen) {
+			this.#onWriteDone(job, new Error("Port closed before the drain"));
+			return;
+		}
+		// Progress for the time limits: the drain starts only now.
+		this.#ioSteps += 1;
+		try {
+			this.#port.drain((drainError) =>
+				this.#onWriteDone(job, drainError ?? null),
+			);
+		} catch (thrown) {
+			this.#onWriteDone(
+				job,
+				thrown instanceof Error ? thrown : new Error(String(thrown)),
+			);
+		}
+	}
+
+	/**
+	 * Handles the end of a write and its drain.
+	 * @param job - Job that was written.
+	 * @param error - Write or drain error, if any.
 	 */
 	#onWriteDone(job: Job, error: Error | null): void {
 		// Ignore jobs abandoned by a loss (including the write watchdog) or by
@@ -568,11 +620,12 @@ export class Connection {
 		this.#inFlight = null;
 		this.#clearWriteTimer();
 		if (error) {
-			// A failed write means the stream is unusable: treat it as a loss.
+			// A failed write or drain means the stream is unusable: treat it as
+			// a loss.
 			this.#fail(error, job);
 			return;
 		}
-		this.#completedWrites += 1;
+		this.#ioSteps += 1;
 		this.#lastSent = job.frame;
 		this.#armKeepAlive();
 		if (!this.#written) {
@@ -677,12 +730,14 @@ export class Connection {
 	}
 
 	/**
-	 * Watches the write in flight. A write that neither completes nor fails
-	 * within `writeTimeoutMs` is treated as a loss of the port; its late
-	 * completion is then ignored. The expiry is checked after the event loop
-	 * has delivered completed I/O (see `startDeadline()`), so a write that
-	 * completed while the event loop was blocked is not reported as lost. Not
-	 * armed while stopping, where the shutdown timeout applies instead.
+	 * Watches the write in flight. A write whose write and drain neither
+	 * complete nor fail within `writeTimeoutMs` is treated as a loss of the
+	 * port; its late completion is then ignored. The expiry is checked after
+	 * the event loop has delivered completed I/O (see `startDeadline()`), so a
+	 * write that completed while the event loop was blocked is not reported
+	 * as lost. Its drain only starts then, so the time limit starts over for
+	 * the drain when the write completed during the check. Not armed while
+	 * stopping, where the shutdown timeout applies instead.
 	 * @param job - Job being written.
 	 */
 	#armWriteTimer(job: Job): void {
@@ -700,7 +755,7 @@ export class Connection {
 				);
 			},
 			// The watchdog alone must not keep the process running.
-			{ unref: true },
+			{ unref: true, progress: () => this.#ioSteps },
 		);
 	}
 

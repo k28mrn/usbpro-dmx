@@ -9,7 +9,7 @@ English | [日本語](https://github.com/k28mrn/usbpro-dmx/blob/main/README.ja.m
 Send DMX512 from Node.js through an ENTTEC DMX USB Pro, with the same `send()` API as [artnet-dmx](https://www.npmjs.com/package/artnet-dmx).
 
 - Send right after `new`: the latest frame is held until the port opens.
-- Frames sent while a write is in progress are merged, so the queue never grows. Optional throttling with `minIntervalMs`.
+- Each write waits until the widget has taken the previous frame, and frames sent meanwhile are merged. Sending faster than the widget outputs piles up frames neither in Node nor in the OS, so the output never falls behind. Optional throttling with `minIntervalMs`.
 - Unplugging is detected even when the scene is static (keep-alive), and the port can be reopened automatically.
 - Blackout on close, typed events, and promise-based `open()`, `close()` and `changeOptions()`.
 - CommonJS build with TypeScript types. Named imports work from ES modules.
@@ -127,9 +127,9 @@ const dmx = new UsbProDMX({
 | `path` | `string` | `""` | Serial port path. Nothing is opened while it is empty. |
 | `baudRate` | `number` | `250000` | Passed to serialport. A placeholder only; see [Protocol notes](#protocol-notes). |
 | `autoOpen` | `boolean` | `true` | Open the port automatically when `path` is set. |
-| `minIntervalMs` | `number` | `0` | Minimum time between the starts of two writes, in ms. `0` disables throttling. |
+| `minIntervalMs` | `number` | `0` | Minimum time between the starts of two writes, in ms. `0` disables throttling. Writes already follow the pace of the widget, so use it only to send less often. |
 | `keepAliveMs` | `number` | `1000` | Rewrite the last frame after this many ms without writes, to detect unplugging. `0` disables it. |
-| `writeTimeoutMs` | `number` | `2000` | Treat the port as lost when a write neither completes nor fails within this many ms. `0` disables it. |
+| `writeTimeoutMs` | `number` | `2000` | Treat the port as lost when a write (including the drain that follows it) neither completes nor fails within this many ms. `0` disables it. |
 | `reconnect` | `boolean \| ReconnectOptions` | `false` | Reopen the same path after an unexpected disconnection. `true` uses the defaults below. |
 | `blackoutOnClose` | `boolean` | `false` | Default of `close({ blackout })`. |
 
@@ -147,7 +147,7 @@ Invalid values throw a `TypeError` (wrong type) or a `RangeError` (out of range)
 - `baudRate` must be a positive integer.
 - `minIntervalMs`, `keepAliveMs` and `writeTimeoutMs` must be finite numbers from 0 to 2147483647, the largest delay that `setTimeout` accepts. The same upper bound applies to `initialDelayMs` and `maxDelayMs`.
 
-**Time limits and a blocked event loop.** Node.js runs due timers before it delivers the results of I/O. So that a long synchronous task in your code cannot turn an operation that completed into a timeout, every time limit of usbpro-dmx (`writeTimeoutMs`, the `timeoutMs` of `close()`, and the fixed limits of 5 seconds for an OS open and 2 seconds for an OS close) is judged only after the event loop has delivered the I/O that completed meanwhile. In `close()`, when the flush has advanced by then (a write completed), the limit starts over for the remaining steps. Blocking the event loop can delay a timeout, but does not cause one by itself.
+**Time limits and a blocked event loop.** Node.js runs due timers before it delivers the results of I/O. So that a long synchronous task in your code cannot turn an operation that completed into a timeout, every time limit of usbpro-dmx (`writeTimeoutMs`, the `timeoutMs` of `close()`, and the fixed limits of 5 seconds for an OS open and 2 seconds for an OS close) is judged only after the event loop has delivered the I/O that completed meanwhile. For a write and its drain, and for the flush in `close()`, when they have advanced by then (a write or a drain completed), the limit starts over for the remaining steps. A drain is a separate I/O that starts only after the completed write is delivered, so a write that completed during the block would otherwise time out. Blocking the event loop can delay a timeout, but does not cause one by itself.
 
 ## API
 
@@ -321,8 +321,9 @@ Unplugging is an expected event in a live setup, so it is reported by `close` on
 - **Short frames.** Frames shorter than 24 channels are padded with zeros to 24, the minimum the widget accepts. Only the channels in the frame are transmitted.
 - **Universe.** Only `0`, which is also the default. Any other value fails with `ERR_INVALID_UNIVERSE`, because the DMX USB Pro has a single output.
 - **`noChange`.** When the frame (after padding) equals the last accepted frame, nothing is written and the callback receives `noChange`. The last accepted frame is the newest of the frame waiting to be written, the frame being written and the last written frame. It is reset when the port is closed, so the first frame after `open()` or `changeOptions()` is always written. An automatic reconnection restores the latest frame and keeps it as the reference.
-- **Merging and `success`.** Only one write is in progress at a time. Frames sent in the meantime replace the waiting frame, and their callbacks are completed together with the frame that replaced them. So `success` means "this frame, or a newer frame that replaced it, was handed to the operating system's serial driver". It does not mean that a fixture changed.
-- **`minIntervalMs`.** Sets the minimum time between the starts of two writes. The first frame is written immediately. Frames sent within the interval are merged, and the newest one is always written at the end of the interval. With the default `0`, merging alone keeps at most one frame waiting.
+- **Merging and `success`.** Only one write is in progress at a time. A write hands the frame to the operating system and lasts until the driver has finished sending it to the widget (drain). Frames sent in the meantime replace the waiting frame, and their callbacks are completed together with the frame that replaced them. So `success` means "this frame, or a newer frame that replaced it, was written and the driver has finished sending it to the widget". It does not mean that a fixture changed.
+- **Keeping pace with the widget.** The DMX USB Pro outputs DMX at a limited rate (around 40 frames per second for 512 channels). If the next frame were written without waiting for the driver to finish, frames sent faster than that would pile up in the OS buffer, and the output would fall behind by seconds. usbpro-dmx waits for the drain before the next write, so the writes follow the pace of the widget, and frames sent meanwhile are merged into the newest one. As a result, `success` arrives about one output cycle of the widget after the send (tens of milliseconds for 512 channels). The drain waits on the libuv thread pool, so while you keep sending, each open port keeps one thread of the pool (4 threads by default) mostly busy. If an application with a lot of file or DNS work runs short of threads, raise `UV_THREADPOOL_SIZE`.
+- **`minIntervalMs`.** Sets the minimum time between the starts of two writes. The first frame is written immediately. Frames sent within the interval are merged, and the newest one is always written at the end of the interval. It is not needed to keep pace with the widget; use it only to send less often.
 - **Callbacks are always asynchronous.** Every callback is called exactly once, on a later microtask, including validation errors and `noChange`.
 - **State.** What happens to a frame depends on the state:
 
@@ -334,7 +335,7 @@ Unplugging is an expected event in a live setup, so it is reported by `close` on
 | `reconnecting` | The callback fails with `ERR_NOT_OPEN` right away, but the frame is kept and written after reconnecting. |
 | `closed` | Fails with `ERR_NOT_OPEN` (message `"Port is not open."`). |
 
-- **Write failures.** A failed write, or a write that does not complete within `writeTimeoutMs`, means the port is lost. The callbacks of the frames being written and waiting receive `ERR_DISCONNECTED`, and a `close` event with `disconnected: true` follows.
+- **Write failures.** A failed write or drain, or a write that does not complete within `writeTimeoutMs`, means the port is lost. The callbacks of the frames being written and waiting receive `ERR_DISCONNECTED`, and a `close` event with `disconnected: true` follows.
 
 ## Keep-alive and disconnect detection
 
@@ -345,7 +346,7 @@ The DMX USB Pro keeps outputting the last frame by itself, so a static scene pro
 - Nothing is written before the first frame. The library never sends zeros on its own.
 - The interval is `max(keepAliveMs, minIntervalMs)`. A 512-channel frame every second is 518 bytes per second.
 - The timer is unref'd, so it does not keep the process alive.
-- Every write, including keep-alive writes, is also watched by `writeTimeoutMs` (default 2000 ms). Some drivers neither complete nor fail a write after unplugging. Such a write is treated as a loss after `writeTimeoutMs`: `close` is emitted with `disconnected: true`, and its `error` (`ERR_DISCONNECTED`) has a `cause` whose `name` is `"TimeoutError"` (message `Write did not complete within 2000 ms`), unlike a failed write, whose `cause` is the error from serialport. If the hung write completes later, it is ignored. While closing, the watchdog is off and the `timeoutMs` of `close()` applies instead. `writeTimeoutMs: 0` disables it.
+- Every write, including keep-alive writes, is also watched by `writeTimeoutMs` (default 2000 ms). The limit covers the write and the drain that follows it. Some drivers neither complete nor fail a write or a drain after unplugging. Such a write is treated as a loss after `writeTimeoutMs`: `close` is emitted with `disconnected: true`, and its `error` (`ERR_DISCONNECTED`) has a `cause` whose `name` is `"TimeoutError"` (message `Write did not complete within 2000 ms`), unlike a failed write, whose `cause` is the error from serialport. If the hung write completes later, it is ignored. While closing, the watchdog is off and the `timeoutMs` of `close()` applies instead. `writeTimeoutMs: 0` disables it.
 - `keepAliveMs: 0` disables it. Unplugging is then noticed only when a write actually happens next. Sending the same data again does not help, because it is `noChange` and writes nothing.
 
 ## Auto reconnect
@@ -559,7 +560,7 @@ A promise returned by `open()` was canceled by `close()` or `changeOptions()`, a
 
 **`send()` reports `success` but nothing lights up**
 
-`success` only means that the frame reached the serial driver. Check the DMX address and mode of the fixture, open its dimmer and shutter channels, and remember that `data[0]` is channel 1. Check the DMX cabling as well.
+`success` only means that the driver has finished sending the frame to the widget. Check the DMX address and mode of the fixture, open its dimmer and shutter channels, and remember that `data[0]` is channel 1. Check the DMX cabling as well.
 
 **The widget does not show up as a COM port on Windows**
 
