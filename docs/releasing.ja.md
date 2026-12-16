@@ -4,14 +4,15 @@
 
 コードブロックのコマンドには、コメントを付けていません。macOS の zsh は、対話シェルでは既定で `#` をコメントとして扱わない（`interactivecomments` がオフ）ため、行末に `# ...` の付いた行を貼ると、`#` 以降がそのままコマンドの引数に渡って失敗します（`npm error code EUSAGE`、`error: pathspec '#' did not match any file(s) known to git` など）。コマンドの説明は、コードブロックの前後の文に書いています。
 
-## 現在の状態（2026-12-16 時点）
+## 現在の状態（2026-12-16 の 0.1.1 の公開時点）
 
 - `0.1.0` は 2026-12-16 に公開済みです。初回の手順 5 で CI が公開する直前に、手元から `0.1.0` が公開されたため（§「0.1.0 の公開で起きたこと」）、**`0.1.0` には provenance が付いていません**。中身は、CI がタグ `v0.1.0` から作った tarball と同じです（shasum `f7faf7dade38e2fbc630fe83dd577c1296fe7b0e`）。
-- Trusted Publisher は 2026-12-16 14:06（UTC）に CLI で登録しました（`k28mrn/usbpro-dmx`、`publish.yml`、Environment `npm`、`npm publish` を許可）。まだ一度も CI の publish に成功していないため、**2026-12-18 14:06（UTC。JST では 23:06）ごろに失効します**。それまでに次の版をタグの push で公開できれば検証済みになり、以後は失効しません。間に合わなければ、次のリリースの前に作り直します（§「2 回目以降」の手順 3）。
+- `0.1.1` は 2026-12-16 に、タグ `v0.1.1` の push で CI（Trusted Publishing）から公開しました。provenance が付いています（`npm view usbpro-dmx@0.1.1 dist.attestations`）。
+- Trusted Publisher は 2026-12-16 14:06（UTC）に CLI で登録しました（`k28mrn/usbpro-dmx`、`publish.yml`、Environment `npm`、`npm publish` を許可）。`0.1.1` の公開が最初の成功なので、設定は検証済みで、失効しません。
 - GitHub の Environment `npm` は作成済みです。作成時の設定は、**Deployment branches and tags** が `v*` のタグだけ、**Required reviewers** はなしです。
 - npm の **Publishing access** は **Require two-factor authentication and disallow tokens** です。
-- dist-tag は `latest: 0.1.0` だけです。`0.1.0-rc.0` は非推奨にしてあります。`0.0.0-stage` は npm が自動で作った仮置きの版です（§「npm の公開で分かったこと」）。
-- GitHub Release `v0.1.0` は作成済みです。
+- dist-tag は `latest: 0.1.1` だけです。`0.1.0-rc.0` は非推奨にしてあります。`0.0.0-stage` は npm が自動で作った仮置きの版です（§「npm の公開で分かったこと」）。
+- GitHub Release は `v0.1.0` と `v0.1.1` を作成済みです。
 
 ## 仕組みの概要
 
@@ -292,7 +293,7 @@ gh run watch
 
 - タグは、package.json の `version` が `0.1.1` になっている main のコミットに付けてください。
 - Environment `npm` に必須の承認者を設定している場合は、publish ジョブが承認待ちになります。実行画面の **Review deployments** から `npm` を選び、**Approve and deploy** で承認します。
-- 初回の `0.1.0` を CI から出せず手元から出した場合（0.1.0 はこれに当たります。§「現在の状態」）は、タグを push する前に Trusted Publisher の設定が失効していないか（npmjs.com の **Settings** → **Trusted publishing**）を確認し、失効していれば削除して作り直してから 48 時間以内に push します。
+- 初回の `0.1.0` を CI から出せず手元から出した場合は、タグを push する前に Trusted Publisher の設定が失効していないか（npmjs.com の **Settings** → **Trusted publishing**）を確認し、失効していれば削除して作り直してから 48 時間以内に push します。
 
 ### 4. 公開を確認する
 
