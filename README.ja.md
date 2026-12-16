@@ -438,7 +438,10 @@ app.on("before-quit", (event) => {
   if (quitting) return;
   event.preventDefault();
   quitting = true;
-  dmx.close({ blackout: true }).then(() => app.quit());
+  // app.quit() は次のタスクで呼ぶ。close() は（ポートを開いていないときなど）
+  // すぐに resolve することがあり、before-quit の発火中に app.quit() を呼ぶと
+  // アプリが終了しないことがある。
+  dmx.close({ blackout: true }).then(() => setImmediate(() => app.quit()));
 });
 ```
 

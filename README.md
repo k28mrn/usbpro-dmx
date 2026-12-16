@@ -439,7 +439,10 @@ app.on("before-quit", (event) => {
   if (quitting) return;
   event.preventDefault();
   quitting = true;
-  dmx.close({ blackout: true }).then(() => app.quit());
+  // Quit in a later task. close() may resolve right away (for example when
+  // the port was never opened), and calling app.quit() while before-quit is
+  // still being emitted can leave the app running.
+  dmx.close({ blackout: true }).then(() => setImmediate(() => app.quit()));
 });
 ```
 
