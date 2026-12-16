@@ -1,6 +1,6 @@
 {
 	"name": "usbpro-dmx",
-	"version": "0.1.1",
+	"version": "0.2.0",
 	"description": "ENTTEC DMX USB Pro controller for Node.js with an artnet-dmx compatible API",
 	"keywords": [
 		"dmx",
