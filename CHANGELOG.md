@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-16
+
+### Fixed
+
+- README (English and Japanese): the Electron example now calls `app.quit()`
+  in a later task (`setImmediate`). When `close()` resolved right away, for
+  example because the port was never opened, calling `app.quit()` while
+  `before-quit` was still being emitted could leave the app running.
+
 ## [0.1.0] - 2026-12-16
 
 First release.
@@ -69,4 +78,5 @@ First release.
 - TypeScript type definitions whose public types do not depend on
   serialport's types.
 
+[0.1.1]: https://github.com/k28mrn/usbpro-dmx/releases/tag/v0.1.1
 [0.1.0]: https://github.com/k28mrn/usbpro-dmx/releases/tag/v0.1.0
