@@ -4,15 +4,16 @@
 
 コードブロックのコマンドには、コメントを付けていません。macOS の zsh は、対話シェルでは既定で `#` をコメントとして扱わない（`interactivecomments` がオフ）ため、行末に `# ...` の付いた行を貼ると、`#` 以降がそのままコマンドの引数に渡って失敗します（`npm error code EUSAGE`、`error: pathspec '#' did not match any file(s) known to git` など）。コマンドの説明は、コードブロックの前後の文に書いています。
 
-## 現在の状態（2026-12-16 の 0.1.1 の公開時点）
+## 現在の状態（2026-12-17 の 0.2.0 の公開時点）
 
 - `0.1.0` は 2026-12-16 に公開済みです。初回の手順 5 で CI が公開する直前に、手元から `0.1.0` が公開されたため（§「0.1.0 の公開で起きたこと」）、**`0.1.0` には provenance が付いていません**。中身は、CI がタグ `v0.1.0` から作った tarball と同じです（shasum `f7faf7dade38e2fbc630fe83dd577c1296fe7b0e`）。
 - `0.1.1` は 2026-12-16 に、タグ `v0.1.1` の push で CI（Trusted Publishing）から公開しました。provenance が付いています（`npm view usbpro-dmx@0.1.1 dist.attestations`）。
+- `0.2.0` は 2026-12-17 に、同じくタグ `v0.2.0` の push で CI から公開しました。provenance が付いています。
 - Trusted Publisher は 2026-12-16 14:06（UTC）に CLI で登録しました（`k28mrn/usbpro-dmx`、`publish.yml`、Environment `npm`、`npm publish` を許可）。`0.1.1` の公開が最初の成功なので、設定は検証済みで、失効しません。
 - GitHub の Environment `npm` は作成済みです。作成時の設定は、**Deployment branches and tags** が `v*` のタグだけ、**Required reviewers** はなしです。
 - npm の **Publishing access** は **Require two-factor authentication and disallow tokens** です。
-- dist-tag は `latest: 0.1.1` だけです。`0.1.0-rc.0` は非推奨にしてあります。`0.0.0-stage` は npm が自動で作った仮置きの版です（§「npm の公開で分かったこと」）。
-- GitHub Release は `v0.1.0` と `v0.1.1` を作成済みです。
+- dist-tag は `latest: 0.2.0` だけです。`0.1.0-rc.0` は非推奨にしてあります。`0.0.0-stage` は npm が自動で作った仮置きの版です（§「npm の公開で分かったこと」）。
+- GitHub Release は `v0.1.0`・`v0.1.1`・`v0.2.0` を作成済みです。
 
 ## 仕組みの概要
 
